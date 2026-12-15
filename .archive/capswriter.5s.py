@@ -26,14 +26,22 @@ import json
 import os
 import subprocess
 import socket
+import time
+from pathlib import Path
 import sys
-from typing import Optional
 
 # ==================== 配置 ====================
-CAPSWRITER_DIR = "/Users/yangqian/Downloads/local_asr/CapsWriter-Offline"
+
+base = Path(__file__).resolve().parent
+if base.name in (".disabled", ".archive", ".argos"):
+    base = base.parent
+sys.path.insert(0, str(base / ".lib"))
+from bar import cache_json, plugin_dir, read_json
+
+CAPSWRITER_DIR = os.environ.get("CAPSWRITER_DIR", os.path.expanduser("~/Downloads/local_asr/CapsWriter-Offline"))
+PM2_CACHE = plugin_dir("cache", __file__) / "pm2.json"
 PM2_BIN = "/opt/homebrew/bin/pm2"
 PM2_APP_NAME = "capswriter"
-PYTHON = "/Users/yangqian/miniconda3/bin/python"
 UDP_HOST = "127.0.0.1"
 UDP_PORT = 6018
 SCRIPT_PATH = os.path.abspath(__file__)
@@ -45,66 +53,31 @@ def pm2_run(args: list[str]) -> subprocess.CompletedProcess:
     """运行 pm2 命令，返回结果"""
     return subprocess.run(
         [PM2_BIN] + args,
-        capture_output=True, text=True, cwd=CAPSWRITER_DIR
+        capture_output=True, text=True, cwd=CAPSWRITER_DIR, timeout=4
     )
 
 
-def is_client_running() -> bool:
-    """检测 CapsWriter 客户端是否正在 PM2 中运行"""
+def client_status():
+    now = time.time()
+    state = read_json(STATUS_FILE)
+    stamp = state.get("timestamp")
+    if isinstance(stamp, (int, float)) and 0 <= now - stamp < 30:
+        recording = bool(state.get("recording"))
+        start = state.get("recording_start_time")
+        duration = max(0, now - start) if recording and isinstance(start, (int, float)) and start > 0 else 0
+        return True, recording, duration
+    cached = read_json(PM2_CACHE)
+    if 0 <= now - cached.get("ts", 0) < 60:
+        return cached.get("running", False), False, 0
     try:
         result = pm2_run(["jlist"])
-        if result.returncode != 0:
-            return False
-        apps = json.loads(result.stdout)
-        for app in apps:
-            if app.get("name") == PM2_APP_NAME:
-                status = app.get("pm2_env", {}).get("status")
-                return status == "online"
-        return False
-    except Exception:
-        return False
-
-
-def get_recording_status() -> tuple[bool, float]:
-    """
-    读取 CapsWriter 录音状态
-
-    Returns:
-        (是否正在录音, 录音时长秒数)
-    """
-    try:
-        import time
-        with open(STATUS_FILE, "r", encoding="utf-8") as f:
-            status = json.load(f)
-
-        if not status.get("recording", False):
-            return False, 0.0
-
-        # 状态文件超过 30 秒未更新，认为已过期（客户端可能异常退出）
-        if time.time() - status.get("timestamp", 0) > 30:
-            return False, 0.0
-
-        start_time = status.get("recording_start_time", 0)
-        duration = time.time() - start_time if start_time > 0 else 0
-        return True, duration
-    except Exception:
-        return False, 0.0
-
-
-def get_client_pid() -> Optional[str]:
-    """获取 PM2 托管的客户端进程 PID"""
-    try:
-        result = pm2_run(["jlist"])
-        if result.returncode != 0:
-            return None
-        apps = json.loads(result.stdout)
-        for app in apps:
-            if app.get("name") == PM2_APP_NAME:
-                pid = app.get("pid")
-                return str(pid) if pid else None
-        return None
-    except Exception:
-        return None
+        running = result.returncode == 0 and any(
+            item.get("name") == PM2_APP_NAME and item.get("pm2_env", {}).get("status") == "online"
+            for item in json.loads(result.stdout))
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        running = False
+    cache_json(PM2_CACHE, {"ts": now, "running": running})
+    return running, False, 0
 
 
 def send_udp_command(command: str) -> bool:
@@ -198,9 +171,11 @@ def main():
     # 如果带参数，执行动作后直接退出
     if len(sys.argv) > 1:
         handle_action(sys.argv[1])
+        if sys.argv[1] in ("start_client", "stop_client"):
+            PM2_CACHE.unlink(missing_ok=True)
         return
 
-    running = is_client_running()
+    running, recording, duration = client_status()
 
     if not running:
         # ===== 客户端未运行 =====
@@ -214,7 +189,6 @@ def main():
         return
 
     # ===== 客户端运行中 =====
-    recording, duration = get_recording_status()
 
     if recording:
         # 正在录音：红色图标 + 时长

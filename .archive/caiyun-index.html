@@ -408,9 +408,9 @@
     </div>
 
     <script>
-        const TOKEN = "Y2FpeXVuIGFwaSB3ZWI";
-        const LNG = "118.0987";
-        const LAT = "24.4365";
+        const TOKEN = window.prompt("Caiyun TOKEN") || "";
+        const LNG = window.prompt("Caiyun LNG") || "";
+        const LAT = window.prompt("Caiyun LAT") || "";
         const API_URL = `https://api.caiyunapp.com/v2/${TOKEN}/${LNG},${LAT}/weather.jsonp`;
 
         const SKYCON_MAP = {

@@ -2,7 +2,7 @@
 
 > **数据来源**: 基于 `2026-06-10 20:00` 对 `https://api.caiyunapp.com/v2/{token}/{lng},{lat}/weather.jsonp` 的真实请求响应编写。
 > 
-> **Token**: `Y2FpeXVuIGFwaSB3ZWI` (H5 页面硬编码)
+> **Token**: `YOUR_CAIYUN_TOKEN` (H5 页面硬编码)
 
 ---
 
@@ -40,7 +40,7 @@ Referer: https://www.caiyunapp.com/h5/
   "tzshift": 28800,
   "timezone": "Asia/Shanghai",
   "server_time": 1781095176,
-  "location": [24.4365, 118.0987],
+  "location": [0.0, 0.0],
   "result": { ... }
 }
 ```

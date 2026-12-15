@@ -1,0 +1,482 @@
+"""彩云天气的预报处理、降雨图和菜单。所有时间均以预报地点的时区为准。"""
+
+import base64
+import json
+import math
+import os
+import random
+import re
+import struct
+import time
+import urllib.parse
+import urllib.request
+import zlib
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from bar import cache_json, label, plugin_dir, read_json
+
+BJT = timezone(timedelta(hours=8))
+TIME_FORMAT = "%Y-%m-%d %H:%M"
+RAIN_THRESHOLD = 0.1
+LOG_APPARENT_ENABLED = False
+LOG_INTERVAL_MINUTES = 30
+
+SKYCON_MAP = {
+    "CLEAR_DAY": "☀️ 晴",
+    "CLEAR_NIGHT": "🌙 晴",
+    "PARTLY_CLOUDY_DAY": "⛅ 多云",
+    "PARTLY_CLOUDY_NIGHT": "🌤️ 多云",
+    "CLOUDY": "☁️ 阴",
+    "LIGHT_RAIN": "💧 小雨",
+    "MODERATE_RAIN": "💦 中雨",
+    "HEAVY_RAIN": "🌧️ 大雨",
+    "STORM_RAIN": "⛈️ 暴雨",
+    "LIGHT_SNOW": "🌨️ 小雪",
+    "MODERATE_SNOW": "🌨️ 中雪",
+    "HEAVY_SNOW": "🌨️ 大雪",
+    "STORM_SNOW": "❄️ 暴雪",
+    "WIND": "💨 大风",
+    "FOG": "🌫️ 雾",
+    "HAZE": "😷 霾",
+    "RAIN": "🌧️ 雨",
+}
+
+
+def _png_chunk(chunk_type, data):
+    chunk = chunk_type + data
+    crc = zlib.crc32(chunk) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk + struct.pack(">I", crc)
+
+
+def _encode_png(rgba_pixels, width, height, ppi=72):
+    """纯标准库 PNG 编码器（RGBA 8bit），支持通过 pHYs 块设置 PPI"""
+    raw = bytearray()
+    for y in range(height):
+        raw += b"\x00"
+        for x in range(width):
+            raw.extend(rgba_pixels[y * width + x])
+    compressed = zlib.compress(raw)
+    sig = b"\x89PNG\r\n\x1a\n"
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+    # pHYs 块：声明物理像素密度，macOS/SwiftBar 据此按实际尺寸渲染
+    ppm = int(round(ppi / 0.0254))  # pixels per meter
+    phys = _png_chunk(b"pHYs", struct.pack(">IIB", ppm, ppm, 1))
+    idat = _png_chunk(b"IDAT", compressed)
+    iend = _png_chunk(b"IEND", b"")
+    return sig + ihdr + phys + idat + iend
+
+
+def _rain_color(val):
+    """根据降雨强度返回 (r, g, b, a)，暖色调：黄→橙→红，参考彩云官方配色"""
+    if val < 0.05:
+        # 接近无雨：浅黄绿，低透明度
+        return (200, 230, 170, 140)
+    elif val < 0.5:
+        # 小雨：浅黄绿 → 黄色 → 浅橙
+        t = (val - 0.05) / 0.45
+        r = int(200 + (255 - 200) * t)
+        g = int(230 + (190 - 230) * t)
+        b = int(170 + (70 - 170) * t)
+        return (r, g, b, 230)
+    elif val < 2.5:
+        # 中雨：浅橙 → 橙色
+        t = (val - 0.5) / 2.0
+        r = 255
+        g = int(190 + (130 - 190) * t)
+        b = int(70 + (30 - 70) * t)
+        return (r, g, b, 230)
+    elif val < 8.0:
+        # 大雨：橙色 → 红色
+        t = (val - 2.5) / 5.5
+        r = int(255 + (230 - 255) * t)
+        g = int(130 + (50 - 130) * t)
+        b = int(30 + (40 - 30) * t)
+        return (r, g, b, 230)
+    elif val < 15.9:
+        # 暴雨：红色 → 深红
+        t = (val - 8.0) / 7.9
+        r = int(230 + (180 - 230) * t)
+        g = int(50 + (20 - 50) * t)
+        b = int(40 + (20 - 40) * t)
+        return (r, g, b, 230)
+    else:
+        # 大暴雨：深红
+        return (160, 20, 20, 230)
+
+
+def render_rain_chart(precip_2h):
+    if not precip_2h or len(precip_2h) < 60 or max(precip_2h) < 0.05:
+        return None
+    # 原始数据最多 120 个分钟级数据点，线性插值到 240 个点
+    CHART_POINTS = 240
+    CHART_HEIGHT = 60
+    SCALE = 2  # 2x 渲染，配合 144 PPI 在 Retina 下更清晰且尺寸不变
+    raw = precip_2h[:120]
+    values = []
+    for i in range(CHART_POINTS):
+        f = i / (CHART_POINTS - 1.0) * (len(raw) - 1)
+        i0 = int(f)
+        i1 = min(i0 + 1, len(raw) - 1)
+        t = f - i0
+        values.append(raw[i0] * (1 - t) + raw[i1] * t)
+    bar_w = 1 * SCALE
+    gap = 0
+    pad_left = 0
+    pad_bottom = 2 * SCALE
+    usable_h_offset = 8 * SCALE
+    W = CHART_POINTS * SCALE
+    H = CHART_HEIGHT * SCALE
+    # 全透明背景
+    pixels = [(0, 0, 0, 0)] * (W * H)
+    height_threshold = 0.4
+    max_val = max(max(values), height_threshold) if max(values) > 0 else height_threshold
+    for i, val in enumerate(values):
+        x0 = pad_left + i * (bar_w + gap)
+        x1 = x0 + bar_w
+        bar_h = max(2 * SCALE, int((val / max_val) * (H - usable_h_offset)))
+        y0 = H - bar_h - pad_bottom
+        y1 = H - pad_bottom
+        color = _rain_color(val)
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                if 0 <= x < W and 0 <= y < H:
+                    pixels[y * W + x] = color
+
+    # 固定阈值横线：0.1mm/h（小雨下限）和 0.3mm/h
+    line_color = (160, 160, 160, 140)
+    for threshold in (0.1, 0.3):
+        if threshold <= max_val:
+            ly = H - pad_bottom - int((threshold / max_val) * (H - usable_h_offset))
+            if 0 <= ly < H:
+                for x in range(W):
+                    pixels[ly * W + x] = line_color
+
+    png_data = _encode_png(pixels, W, H, ppi=72 * SCALE)
+    return base64.b64encode(png_data).decode()
+
+
+def precip_level(val):
+    if val < 0.1:
+        return "", ""
+    elif val <= 2.5:
+        return "💧", "LIGHT_RAIN"
+    elif val <= 8.0:
+        return "💦", "MODERATE_RAIN"
+    elif val <= 15.9:
+        return "🌧️", "HEAVY_RAIN"
+    else:
+        return "⛈️", "STORM_RAIN"
+
+
+def sunset_in_hour(daily_astro, h_dt, now):
+    """若日落发生在 h_dt 这一小时内且尚未过去，返回 'HH:MM'，否则返回 None"""
+    date_str = h_dt.strftime("%Y-%m-%d")
+    for a in daily_astro or []:
+        if a.get("date") != date_str:
+            continue
+        try:
+            ss = datetime.strptime(f"{date_str} {a.get('sunset', {}).get('time', '')}", "%Y-%m-%d %H:%M")
+        except (TypeError, ValueError):
+            return None
+        if h_dt <= ss < h_dt + timedelta(hours=1) and ss >= now:
+            return ss.strftime("%H:%M")
+        return None
+    return None
+
+
+def log_apparent_data(data, config):
+    if not LOG_APPARENT_ENABLED:
+        return
+    archive = plugin_dir("data")
+    path = archive / "caiyun_apparent_log.jsonl"
+    result = data.get("result", {}) or {}
+    rt = result.get("realtime", {}) or {}
+    server_time = data.get("server_time", 0)
+    if not rt or not server_time:
+        return
+
+    # 读日志尾部最后一条有效记录，判断是否需要跳过
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            f.seek(0, 2)  # EOF
+            size = f.tell()
+            if size > 0:
+                f.seek(max(0, size - 4096))
+                tail = f.read().decode("utf-8", errors="ignore").strip().split("\n")
+                last_rec = None
+                for line in reversed(tail):
+                    if not line.strip():
+                        continue
+                    try:
+                        last_rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    break
+                if last_rec:
+                    if last_rec.get("server_time") == server_time:
+                        return  # 同一份 API 数据，不重复记录
+                    try:
+                        last_dt = datetime.strptime(last_rec.get("ts", ""), "%Y-%m-%dT%H:%M:%S%z")
+                        if datetime.now(BJT) - last_dt < timedelta(minutes=LOG_INTERVAL_MINUTES):
+                            return  # 距上一条记录太近，跳过
+                    except ValueError:
+                        pass
+
+    wind = rt.get("wind", {}) or {}
+    temp = rt.get("temperature", 0)
+    humidity = rt.get("humidity", 0)
+    wind_speed = wind.get("speed", 0)
+    record = {
+        "ts": datetime.now(BJT).strftime("%Y-%m-%dT%H:%M:%S+08:00"),
+        "server_time": server_time,
+        "lng": config["lng"],
+        "lat": config["lat"],
+        # ---- 输入特征（回归自变量）----
+        "temperature": temp,  # °C
+        "humidity": humidity,  # 相对湿度 0-1
+        "wind_speed": wind_speed,  # m/s
+        "wind_direction": wind.get("direction", 0),  # °
+        "cloudrate": rt.get("cloudrate"),  # 云量 0-1
+        "dswrf": rt.get("dswrf"),  # 向下短波辐射 W/m²
+        "pres": rt.get("pres"),  # 气压 Pa
+        "visibility": rt.get("visibility"),  # 能见度 km
+        "skycon": rt.get("skycon"),  # 天气现象
+        "aqi": rt.get("aqi"),  # AQI
+        "precip_local_intensity": ((rt.get("precipitation") or {}).get("local") or {}).get(
+            "intensity"
+        ),  # 本地降雨 mm/h
+        # ---- 目标值 y ----
+        "apparent_temperature": rt.get("apparent_temperature", temp),  # 官方体感温度 °C
+        # ---- 基线：脚本当前启发式估算 ----
+        "est_apparent_temperature": apparent_temperature(temp, humidity, wind_speed),
+    }
+    archive.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def configuration(argos=False):
+    directory = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "swiftbar"
+    path = directory / "caiyun.json"
+    if argos and (directory / "caiyun-argos.json").is_file():
+        path = directory / "caiyun-argos.json"
+    values = read_json(path)
+    for key in ("token", "lng", "lat"):
+        values[key] = os.getenv("CAIYUN_" + key.upper(), values.get(key))
+    if (
+        not values["token"]
+        or not -180 <= float(values["lng"]) <= 180
+        or not -90 <= float(values["lat"]) <= 90
+    ):
+        raise ValueError("彩云配置无效")
+    return values
+
+
+def fetch_weather(config):
+    token = urllib.parse.quote(str(config["token"]), safe="")
+    coords = f"{config['lng']},{config['lat']}"
+    url = f"https://api.caiyunapp.com/v2/{token}/{coords}/weather.jsonp?hourlysteps=120&random={random.random()}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36",
+            "Referer": "https://www.caiyunapp.com/h5/",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=12) as response:
+        return json.load(response)
+
+
+def number(value, default=None):
+    return value if type(value) in (float, int) and math.isfinite(value) else default
+
+
+def apparent_temperature(temp_c, humidity_frac, wind_speed_ms):
+    """暖季保留原来的本地拟合。低温时只在有足够风速时估算风寒。"""
+    t = number(temp_c)
+    if t is None:
+        return None
+    speed = max(0, number(wind_speed_ms, 0))
+    if t < 10:
+        kmh = speed * 3.6
+        if kmh < 4.8:
+            return t
+        return min(t, 13.12 + 0.6215 * t + (0.3965 * t - 11.37) * kmh**0.16)
+    if number(humidity_frac) is None:
+        return None
+    e = min(1, max(0, humidity_frac)) * 6.105 * math.exp(17.27 * t / (237.7 + t))
+    return 1.04 * t + 0.2 * e - 0.18 * speed - 2.7
+
+
+def rows(section, name):
+    return [row for row in section.get(name) or [] if isinstance(row, dict)]
+
+
+def forecast_time(raw):
+    try:
+        return datetime.strptime(raw, TIME_FORMAT)
+    except (ValueError, TypeError):
+        return None
+
+
+def first_rain(hourly, minute_values, now, minute_start):
+    # A minute forecast is more specific than the overlapping whole-hour value.
+    end = now + timedelta(hours=24)
+    for i, val in enumerate(minute_values[:120]):
+        when = minute_start + timedelta(minutes=i)
+        if now.replace(second=0, microsecond=0) <= when < end and val >= RAIN_THRESHOLD:
+            return when
+    current = now.replace(minute=0, second=0, microsecond=0)
+    for row in rows(hourly, "precipitation"):
+        when = forecast_time(row.get("datetime"))
+        if when and current <= when < end and number(row.get("value"), 0) >= RAIN_THRESHOLD:
+            return max(when, now)
+    return None
+
+
+def hourly_lines(hourly, daily, now):
+    series = {
+        name: {r.get("datetime"): r for r in rows(hourly, name)}
+        for name in ("skycon", "precipitation", "wind", "humidity")
+    }
+    start = now.replace(minute=0, second=0, microsecond=0)
+    for t in rows(hourly, "temperature"):
+        raw = t.get("datetime")
+        when = forecast_time(raw)
+        value = number(t.get("value"))
+        if not when or when < start or value is None:
+            continue
+        stamp = (
+            "现在"
+            if when == start
+            else when.strftime("%H:%M" if when.date() == now.date() else "%m-%d %H:%M")
+        )
+        rain = number(series["precipitation"].get(raw, {}).get("value"), 0)
+        sky = series["skycon"].get(raw, {}).get("value")
+        if sky == "RAIN" and rain >= RAIN_THRESHOLD:
+            sky = precip_level(rain)[1]
+        icon, _, desc = SKYCON_MAP.get(sky, "🌡️ ").partition(" ")
+        parts = [icon, stamp, f"{value:.1f}°"]
+        if rain < RAIN_THRESHOLD and when < start + timedelta(days=1):
+            apparent = apparent_temperature(
+                value, series["humidity"].get(raw, {}).get("value"), series["wind"].get(raw, {}).get("speed")
+            )
+            if apparent is not None:
+                parts.append(f"{apparent:.1f}°")
+        if desc:
+            parts.append(desc)
+        if rain >= RAIN_THRESHOLD:
+            parts.append(f"{rain:.1f}mm")
+        yield " ".join(parts), sunset_in_hour(rows(daily, "astro"), when, now)
+
+
+def daily_lines(daily, today):
+    sky = {r.get("date"): r.get("value") for r in rows(daily, "skycon")}
+    for row in rows(daily, "temperature"):
+        raw = row.get("date")
+        try:
+            date = datetime.strptime(raw, "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            continue
+        offset = (date - today).days
+        low, high = number(row.get("min")), number(row.get("max"))
+        if offset < 0 or low is None or high is None:
+            continue
+        day = ("今天", "明天")[offset] if offset < 2 else "周" + "一二三四五六日"[date.weekday()]
+        icon, _, desc = SKYCON_MAP.get(sky.get(raw), "🌡️ ").partition(" ")
+        yield f"{icon} {day} {date:%m-%d} {low:.0f}°~{high:.0f}° {desc}"
+
+
+def render(data, now_ts, argos=False, cached=False):
+    """Construct the whole menu before replacing a known-good cache."""
+    if data.get("status") != "ok":
+        raise ValueError("无天气数据")
+    result = data.get("result") or {}
+    rt = result.get("realtime") or {}
+    temp = number(rt.get("temperature"))
+    ts = number(data.get("server_time"))
+    if temp is None or not ts or ts > now_ts + 600:
+        raise ValueError("无有效实况或更新时间")
+    tz = timezone(timedelta(seconds=number(data.get("tzshift"), 28800)))
+    now = datetime.fromtimestamp(now_ts, tz).replace(tzinfo=None)
+    updated = datetime.fromtimestamp(ts, tz).replace(tzinfo=None)
+    stale = cached or now_ts - ts > 30 * 60
+    hourly, daily = result.get("hourly") or {}, result.get("daily") or {}
+    minute = result.get("minutely") or {}
+    values = (
+        [number(v, 0) for v in minute.get("precipitation_2h") or []] if minute.get("status") == "ok" else []
+    )
+    start = updated.replace(second=0, microsecond=0)
+    rain = first_rain(hourly, values, now, start) if not stale else None
+    sky = SKYCON_MAP.get(rt.get("skycon"), "🌡️").replace(" ", "")
+    marker = ("🌧 现在 " if rain <= now else f"🌧 {rain:%H:%M} ") if rain else ""
+    title = marker + sky + f" {temp:.1f}" + ("°C" if argos else "") + (" ·" if stale else "")
+    style = "font='Noto Sans CJK SC' size=9" if argos else "font='Sarasa Mono SC' size=13"
+    lines = [title + " | refresh=true " + ("size=10" if argos else style)]
+
+    def section(items):
+        if items:
+            lines.append("---")
+            lines.extend(f"{label(item)} | {style} refresh=true" for item in items)
+
+    stamp = updated.strftime("%m-%d %H:%M" if stale or updated.date() != now.date() else "%H:%M")
+    section([("获取失败，缓存于 " if cached else "数据较旧，更新于 " if stale else "更新于 ") + stamp])
+    if not stale and result.get("forecast_keypoint"):
+        summary = re.sub(r"呢|最近的|吧|~|哦|您|还是|把", "", str(result["forecast_keypoint"]))
+        section([line for line in summary.split("，") if line.strip()])
+    current = f"🌡️ 温度 {temp:.1f}°C"
+    apparent = number(rt.get("apparent_temperature"))
+    if apparent is not None:
+        current += f"  体感 {apparent:.1f}°C"
+    details = [current]
+    humidity = number(rt.get("humidity"))
+    if humidity is not None:
+        details.append(f"相对湿度 {humidity:.0%}")
+    section(details)
+    if not stale:
+        skip = max(0, int((now - start).total_seconds() // 60))
+        chart = render_rain_chart(values[skip:])
+        if chart:
+            lines.extend(["---", f" | image={chart} refresh=true"])
+    hours = []
+    for i, (row, sunset) in enumerate(hourly_lines(hourly, daily, now)):
+        if i == 12:
+            hours.append("逐小时预报")
+        prefix = "-- " if i >= 12 else ""
+        hours.append(prefix + row)
+        if sunset:
+            hours.append(prefix + "🌇 日落 " + sunset)
+    section(hours)
+    days = list(daily_lines(daily, now.date()))
+    section(days[:7] + (["天级预报"] + ["-- " + line for line in days[7:]] if len(days) > 7 else []))
+    lines.extend(["---", "刷新 | refresh=true", "彩云天气 | href=https://www.caiyunapp.com/h5/"])
+    return "\n".join(lines)
+
+
+def main(argos=False):
+    try:
+        config = configuration(argos)
+    except (TypeError, ValueError):
+        print("彩云 ? | refresh=true\n---\n请检查 ~/.config/swiftbar/caiyun.json 中的 token、lng 和 lat")
+        return
+    cache = plugin_dir("cache") / "weather.json"
+    location = [str(config["lng"]), str(config["lat"])]
+    try:
+        data = fetch_weather(config)
+        menu = render(data, time.time(), argos)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError):
+        saved = read_json(cache)
+        try:
+            if saved.get("location") != location:
+                raise ValueError
+            menu = render(saved["data"], time.time(), argos, cached=True)
+        except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError):
+            menu = "彩云 ? | refresh=true\n---\n获取天气失败，点击重试 | refresh=true"
+    else:
+        cache_json(cache, {"data": data, "location": location})
+        try:
+            log_apparent_data(data, config)
+        except (OSError, ValueError, TypeError):
+            pass
+    print(menu)

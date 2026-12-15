@@ -8,7 +8,7 @@
 
 """
 SwiftBar 插件: BetterTouchTool 触发器（trigger）快速开关
-刷新频率: 1 分钟（文件名里的 .1m. 控制）
+刷新频率: 10 分钟，打开菜单时也刷新
 
 功能:
 - 菜单栏只显示已启用的数量，例如 9；总数看菜单里各分组标题上的 x/y
@@ -47,6 +47,14 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+
+base = Path(__file__).resolve().parent
+if base.name in (".disabled", ".archive", ".argos"):
+    base = base.parent
+sys.path.insert(0, str(base / ".lib"))
+from bar import label as safe_label, lock, plugin_dir, quote, read_json, write_json
+
+SNAPSHOT = plugin_dir("data", __file__) / "last_batch.json"
 
 # -----------------------------------------------------------------------------
 # 配置
@@ -351,7 +359,7 @@ def set_enabled(uuid: str, target: int):
 # 输出
 # -----------------------------------------------------------------------------
 def esc(text: str) -> str:
-    return str(text).replace("|", "\\|").replace("\n", " ")
+    return safe_label(text)
 
 
 def menu_item(title: str, *params) -> str:
@@ -374,7 +382,7 @@ def row_line(row: dict, indent: int = 0) -> str:
     line = menu_item(
         f'{mark} {row["name"]} · {row["action"]}',
         f'color={COLOR_ON if row["on"] else COLOR_OFF}',
-        f"bash={sys.executable}", f"param1={SCRIPT_PATH}", "param2=--toggle", f'param3={row["uuid"]}',
+        f"bash={quote(sys.executable)}", f"param1={quote(SCRIPT_PATH)}", "param2=--toggle", f'param3={row["uuid"]}',
         "terminal=false", "refresh=true",
     )
     return "--" + line if indent else line
@@ -443,19 +451,22 @@ def print_menu():
     print("---")
     print(menu_item(
         "全部启用",
-        f"bash={sys.executable}", f"param1={SCRIPT_PATH}", "param2=--all-on",
+        f"bash={quote(sys.executable)}", f"param1={quote(SCRIPT_PATH)}", "param2=--all-on",
         "terminal=false", "refresh=true",
     ))
     print(menu_item(
         "全部停用",
-        f"bash={sys.executable}", f"param1={SCRIPT_PATH}", "param2=--all-off",
+        f"bash={quote(sys.executable)}", f"param1={quote(SCRIPT_PATH)}", "param2=--all-off",
         "terminal=false", "refresh=true",
     ))
 
     print("---")
+    if SNAPSHOT.is_file():
+        print(menu_item("恢复上次批量操作前的状态", f"bash={quote(sys.executable)}",
+                        f"param1={quote(SCRIPT_PATH)}", "param2=--restore", "terminal=false", "refresh=true"))
     print(menu_item(
         "复制全部触发器清单",
-        f"bash={sys.executable}", f"param1={SCRIPT_PATH}", "param2=--list",
+        f"bash={quote(sys.executable)}", f"param1={quote(SCRIPT_PATH)}", "param2=--list",
         "terminal=false", "refresh=true",
     ))
     print(menu_item(
@@ -500,6 +511,7 @@ def main():
     parser.add_argument("--all-on", action="store_true", help="启用所有触发器（已删除的除外）")
     parser.add_argument("--all-off", action="store_true", help="停用所有触发器（已删除的除外）")
     parser.add_argument("--list", action="store_true", help="把所有触发器清单复制到剪贴板")
+    parser.add_argument("--restore", action="store_true", help="恢复批量操作前的状态")
     args = parser.parse_args()
 
     if args.list:
@@ -519,18 +531,26 @@ def main():
             return 1
         return 0
 
-    if args.all_on or args.all_off:
+    if args.all_on or args.all_off or args.restore:
         if not btt_running():
             print("BetterTouchTool 没有运行", file=sys.stderr)
             return 1
-        target = 1 if args.all_on else 0
-        failures = []
-        for uuid, _, app in all_triggers():
-            if app in DELETED_APP_SCOPES:
-                continue
-            ok, err = set_enabled(uuid, target)
-            if not ok:
-                failures.append(f"{uuid}: {err}")
+        with lock(SNAPSHOT.with_suffix('.lock')):
+            current = {uuid: int(is_enabled(trigger)) for uuid, trigger, app in all_triggers()
+                       if app not in DELETED_APP_SCOPES}
+            targets = read_json(SNAPSHOT) if args.restore else dict.fromkeys(current, int(args.all_on))
+            if not current or not targets:
+                print("没有可操作的触发器或备份", file=sys.stderr)
+                return 1
+            changes = {uid: target for uid, target in targets.items()
+                       if uid in current and target in (0, 1) and current[uid] != target}
+            if changes and not args.restore:
+                write_json(SNAPSHOT, {uid: current[uid] for uid in changes})
+            failures = []
+            for uuid, target in changes.items():
+                ok, err = set_enabled(uuid, target)
+                if not ok:
+                    failures.append(f"{uuid}: {err}")
         if failures:
             print("；".join(failures), file=sys.stderr)
             return 1

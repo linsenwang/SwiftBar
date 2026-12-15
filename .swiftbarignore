@@ -3,3 +3,13 @@
 # 路径是相对插件目录的（目录 URL 自带结尾 /），所以不要写开头的 /。
 __pycache__/
 __pycache__/*
+
+.lib/*
+.tests/*
+.archive/*
+.disabled/*
+.argos/*
+*.pyc
+*.json
+*.jsonl
+*.log

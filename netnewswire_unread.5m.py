@@ -4,19 +4,11 @@
 # <swiftbar.hideLastUpdated>true</swiftbar.hideLastUpdated>
 # <swiftbar.hideDisablePlugin>true</swiftbar.hideDisablePlugin>
 # <swiftbar.hideSwiftBar>true</swiftbar.hideSwiftBar>
+# <swiftbar.runInBash>false</swiftbar.runInBash>
 
-"""
-SwiftBar 插件: NetNewsWire 未读数
-
-- 菜单栏显示未读总数，非 0 时蓝色
-- 左键点击：标题先显示「抓取中」，触发 NetNewsWire 抓取，完成后显示
-  「抓取完成」听一会，再还原成纯数字
-- 右键：查看各账号未读数、上次抓取成功时间
-- 定时刷新另外由 local_rss 的 run.sh 负责
-"""
+"""只读未读数。点击和 local_rss 请求共用一个刷新任务。"""
 
 import datetime as dt
-import json
 import plistlib
 import sqlite3
 import subprocess
@@ -24,6 +16,9 @@ import sys
 import time
 import urllib.parse
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / ".lib"))
+from bar import cache_json, label, lock, plugin_dir, quote, read_json, refresh
 
 ACCOUNTS_DIR = (
     Path.home()
@@ -36,12 +31,14 @@ ACCOUNTS_DIR = (
     / "NetNewsWire"
     / "Accounts"
 )
-CACHE_PATH = Path.home() / "Library" / "Caches" / "swiftbar-netnewswire.json"
-REQUEST_PATH = Path.home() / "Library" / "Caches" / "swiftbar-netnewswire.request"
-
-FETCH_SETTLE_SECONDS = 2.5
-DONE_SHOW_SECONDS = 0.1
-UI_STATE_TTL = 30
+CACHE_DIR = plugin_dir("cache", __file__)
+STATE_PATH = CACHE_DIR / "refresh.json"
+UNREAD_PATH = CACHE_DIR / "counts.json"
+# Keep this hand-off path in sync with local_rss/run.sh.
+REQUEST_PATH = Path.home() / "Library/Caches/swiftbar-netnewswire.request"
+DONE_SHOW_SECONDS = 2
+VERIFY_SECONDS = 15
+UI_STATE_TTL = 55
 
 REFRESH_SCRIPT = """
 tell application "System Events"
@@ -63,57 +60,38 @@ return "no-menu"
 """
 
 
-def plugin_path() -> str:
-    return str(Path(sys.argv[0]).resolve())
+def read_settings(account_dir):
+    with open(account_dir / "Settings.plist", "rb") as source:
+        data = plistlib.load(source)
+    if not isinstance(data, dict) or "isActive" not in data:
+        raise ValueError("账号配置不完整")
+    return data
 
 
-def load_cache() -> dict:
-    try:
-        with open(CACHE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def save_cache(cache: dict) -> None:
-    try:
-        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = CACHE_PATH.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cache, f)
-        tmp.replace(CACHE_PATH)
-    except OSError:
-        pass
-
-
-def read_settings(account_dir: Path) -> dict:
-    try:
-        with open(account_dir / "Settings.plist", "rb") as f:
-            data = plistlib.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, plistlib.InvalidFileException, ValueError):
-        return {}
-
-
-def active_accounts() -> list:
-    """返回 [(账号名, DB 路径), ...]，只包含 NetNewsWire 中启用的账号。"""
+def active_accounts():
+    for attempt in range(5):
+        try:
+            directories = sorted(ACCOUNTS_DIR.iterdir())
+            break
+        except InterruptedError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
     accounts = []
-    if not ACCOUNTS_DIR.is_dir():
-        return accounts
-    for account_dir in sorted(ACCOUNTS_DIR.iterdir()):
-        db_path = account_dir / "DB.sqlite3"
-        if not db_path.is_file():
+    for directory in directories:
+        if directory.name.startswith(".") or not directory.is_dir():
             continue
-        settings = read_settings(account_dir)
-        if not settings.get("isActive"):
+        db = directory / "DB.sqlite3"
+        if not db.exists() and not (directory / "Settings.plist").exists():
             continue
-        name = (
-            settings.get("name")
-            or settings.get("username")
-            or ("On My Mac" if account_dir.name == "OnMyMac" else "账号")
-        )
-        accounts.append((name, db_path))
+        settings = read_settings(directory)
+        if settings["isActive"]:
+            name = (
+                settings.get("name")
+                or settings.get("username")
+                or ("On My Mac" if directory.name == "OnMyMac" else "账号")
+            )
+            accounts.append((name, db))
     return accounts
 
 
@@ -122,9 +100,7 @@ def unread_count(db_path: Path) -> int:
     con = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=2.0)
     try:
         row = con.execute(
-            "SELECT COUNT(*) FROM statuses s "
-            "JOIN articles a ON a.articleID = s.articleID "
-            "WHERE s.read = 0"
+            "SELECT COUNT(*) FROM statuses s JOIN articles a ON a.articleID = s.articleID WHERE s.read = 0"
         ).fetchone()
         return int(row[0]) if row else 0
     finally:
@@ -132,11 +108,14 @@ def unread_count(db_path: Path) -> int:
 
 
 def app_running() -> bool:
-    return subprocess.run(
-        ["/usr/bin/pgrep", "-x", "NetNewsWire"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    ).returncode == 0
+    return (
+        subprocess.run(
+            ["/usr/bin/pgrep", "-x", "NetNewsWire"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
 
 
 def trigger_refresh() -> tuple:
@@ -166,7 +145,7 @@ def trigger_refresh() -> tuple:
             return False, "调用刷新超时"
 
         output = (proc.stdout or "").strip()
-        last_error = (proc.stderr or "").strip().splitlines()[0] if proc.stderr else ""
+        last_error = (proc.stderr or "").strip().splitlines()[0] if (proc.stderr or "").strip() else ""
 
         if proc.returncode == 0 and output == "ok":
             return True, ""
@@ -189,152 +168,173 @@ def fmt_time(ts: float) -> str:
     return value.strftime("%m-%d %H:%M:%S")
 
 
-def take_request() -> bool:
-    """run.sh 抓取完成后会写一个请求文件，由插件（SwiftBar 的权限）去刷新 NNW。"""
+READ_ERRORS = (OSError, ValueError, sqlite3.Error, plistlib.InvalidFileException)
+
+
+def fetch_marker(db):
+    end = read_settings(db.parent).get("lastArticleFetchEndTime")
+    if isinstance(end, dt.datetime):
+        return end.replace(tzinfo=dt.timezone.utc).timestamp() if end.tzinfo is None else end.timestamp()
+    return 0
+
+
+def wait_for_completion(before, started):
+    deadline = time.monotonic() + VERIFY_SECONDS
+    if not before:
+        return None
+    while time.monotonic() < deadline:
+        times = [fetch_marker(path) for path in before]
+        if all(t > old and t >= started - 1 for t, old in zip(times, before.values())):
+            return max(times)
+        time.sleep(0.5)
+    return None
+
+
+def update_ui(state, status):
+    state.update(ui_state=status, ui_state_time=time.time())
+    cache_json(STATE_PATH, state)
     try:
-        raw = REQUEST_PATH.read_text(encoding="utf-8").strip()
-    except OSError:
-        return False
-    try:
-        REQUEST_PATH.unlink()
-    except OSError:
+        refresh("netnewswire_unread")
+    except (OSError, subprocess.TimeoutExpired):
         pass
-    try:
-        requested_at = float(raw)
-    except ValueError:
-        return False
-    return time.time() - requested_at <= 300
 
 
-def refresh_plugin() -> None:
-    # SwiftBar 2.1.x 里插件 ID 是绝对路径，refreshplugin 只认短名；传完整文件名匹配不到（2.1.2 才修复）
-    name = urllib.parse.quote(Path(sys.argv[0]).name.split(".")[0])
-    subprocess.run(
-        ["/usr/bin/open", "-g", f"swiftbar://refreshplugin?name={name}"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-
-def handle_click(cache: dict) -> None:
-    seq = int(cache.get("ui_seq", 0) or 0) + 1
-    cache["ui_seq"] = seq
-    cache["ui_state"] = "fetching"
-    cache["ui_state_time"] = time.time()
-    save_cache(cache)
-    refresh_plugin()
-
-    ok, message = trigger_refresh()
-    if not ok:
-        latest = load_cache()
-        if int(latest.get("ui_seq", 0) or 0) == seq:
-            latest["ui_state"] = ""
-            latest["ui_state_time"] = time.time()
-            latest["last_error"] = message
-            save_cache(latest)
-        refresh_plugin()
-        return
-
-    time.sleep(FETCH_SETTLE_SECONDS)
-    latest = load_cache()
-    if int(latest.get("ui_seq", 0) or 0) != seq:
-        return
-    latest["last_success"] = time.time()
-    latest["last_error"] = ""
-    latest["ui_state"] = "done"
-    latest["ui_state_time"] = time.time()
-    save_cache(latest)
-    refresh_plugin()
-
-    time.sleep(DONE_SHOW_SECONDS)
-    latest = load_cache()
-    if int(latest.get("ui_seq", 0) or 0) == seq and latest.get("ui_state") == "done":
-        latest["ui_state"] = ""
-        latest["ui_state_time"] = time.time()
-        save_cache(latest)
-    refresh_plugin()
-
-
-def main() -> None:
-    cache = load_cache()
-
-    if sys.argv[1:2] == ["--click"]:
-        handle_click(cache)
-        return
-
-    if take_request():
-        ok, message = trigger_refresh()
-        if ok:
-            time.sleep(FETCH_SETTLE_SECONDS)
-            cache["last_success"] = time.time()
-            cache["last_error"] = ""
-        else:
-            cache["last_error"] = message
-        save_cache(cache)
-
-    per_account = []
-    total = 0
-    error = ""
-    for name, db_path in active_accounts():
+def handle_refresh():
+    with lock(CACHE_DIR / "refresh.lock", wait=False) as acquired:
+        if not acquired:
+            return
+        state = read_json(STATE_PATH)
+        state.update(last_error="", pending=False)
+        update_ui(state, "fetching")
         try:
-            count = unread_count(db_path)
-        except (sqlite3.Error, OSError) as exc:
-            error = str(exc)
-            count = 0
-        per_account.append((name, count))
-        total += count
+            try:
+                before = {db: fetch_marker(db) for _, db in active_accounts()}
+            except READ_ERRORS:
+                # Still let the app refresh when the initial account scan failed.
+                before = {}
+            started = time.time()
+            ok, message = trigger_refresh()
+            if not ok:
+                state["last_error"] = message
+            else:
+                state["last_request"] = started
+                state["pending"] = True
+                completed = wait_for_completion(before, started)
+                if completed:
+                    state.update(last_success=completed, pending=False)
+                    update_ui(state, "done")
+                    time.sleep(DONE_SHOW_SECONDS)
+        except READ_ERRORS + (subprocess.TimeoutExpired,) as exc:
+            state["last_error"] = str(exc)
+        finally:
+            update_ui(state, "")
 
-    action = (
-        f"bash={sys.executable or '/usr/bin/python3'} param1={plugin_path()} "
-        "param2=--click terminal=false"
-    )
-    ui_state = str(cache.get("ui_state", ""))
-    ui_state_time = float(cache.get("ui_state_time", 0) or 0)
-    if ui_state and time.time() - ui_state_time > UI_STATE_TTL:
-        ui_state = ""
 
+def take_request():
+    with lock(CACHE_DIR / "request.lock"):
+        try:
+            raw = REQUEST_PATH.read_text(encoding="utf-8").strip()
+            if not raw:  # producer may not have finished writing
+                return False
+            REQUEST_PATH.unlink()
+            return 0 <= time.time() - float(raw) <= 300
+        except (OSError, ValueError):
+            return False
+
+
+def snapshot():
+    try:
+        accounts = active_accounts()
+        if not accounts:
+            return [], "未读取到启用的 NetNewsWire 账号"
+        pairs = [(name, unread_count(db)) for name, db in accounts]
+    except READ_ERRORS as exc:
+        return [], f"读取未读数失败 · {exc}"
+    cache_json(UNREAD_PATH, {"ts": time.time(), "total": sum(count for _, count in pairs)})
+    return pairs, ""
+
+
+def reconcile_pending(state):
+    """A feed sync can take longer than the interactive wait."""
+    if not state.get("pending") or not state.get("last_request"):
+        return state
+    with lock(CACHE_DIR / "refresh.lock", wait=False) as acquired:
+        if not acquired:
+            return state
+        latest = read_json(STATE_PATH)
+        if not latest.get("pending") or latest.get("last_request") != state["last_request"]:
+            return latest
+        try:
+            markers = [fetch_marker(db) for _, db in active_accounts()]
+        except READ_ERRORS:
+            return state
+        if markers and min(markers) >= state["last_request"]:
+            latest.update(last_success=max(markers), pending=False, last_error="")
+            cache_json(STATE_PATH, latest)
+        return latest
+
+
+def render():
+    state = reconcile_pending(read_json(STATE_PATH))
+    pairs, error = snapshot()
+    total = sum(count for _, count in pairs)
+    saved = read_json(UNREAD_PATH) if error else {}
+    ui = state.get("ui_state") if 0 <= time.time() - state.get("ui_state_time", 0) < UI_STATE_TTL else ""
+    color = ""
     if error:
-        title, suffix = "?", " color=red"
-    elif ui_state == "fetching":
-        title, suffix = "抓取中", ""
-    elif ui_state == "done":
-        title, suffix = "抓取完成", ""
-    elif total > 0:
-        title, suffix = str(total), " color=#007AFF"
+        title, color = "?", " color=red"
+        if isinstance(saved.get("total"), int) and saved.get("ts"):
+            title, color = f"{saved['total']} ·", " color=#888888"
+    elif ui == "fetching":
+        title = f"↻ {total}"
+    elif ui == "done":
+        title, color = f"✓ {total}", " color=green"
     else:
-        title, suffix = "0", ""
-    print(f"{title} | {action}{suffix}")
-
+        title = str(total)
+        if total:
+            color = " color=#007AFF"
+    print(
+        f"{title} | bash={quote(sys.executable)} param1={quote(Path(__file__).resolve())} param2=--click terminal=false{color}"
+    )
     print("---")
-    for name, count in per_account:
-        color = "#FF6600" if count else "#888888"
-        print(f"{name}: {count} | size=12 color={color}")
-    if not per_account:
-        print("未读取到 NetNewsWire 账号 | size=12 color=#888888")
-
+    for name, count in pairs:
+        shade = "#FF6600" if count else "#888888"
+        print(f"{label(name)}: {count} | size=12 color={shade}")
+    if error:
+        print(f"{label(error)} | size=12 color=red")
+        if saved.get("ts"):
+            print(f"缓存于 {fmt_time(saved['ts'])} | size=12 color=#888888")
     print("---")
-    last_success = float(cache.get("last_success", 0) or 0)
-    if last_success:
-        print(f"上次抓取成功: {fmt_time(last_success)} | size=12 color=#888888")
-    else:
-        print("上次抓取成功: 无 | size=12 color=#888888")
+    if ui == "fetching":
+        print("正在等待 NetNewsWire 完成刷新 | size=12")
+    elif state.get("pending") and state.get("last_request"):
+        print(f"已请求刷新 {fmt_time(state['last_request'])}，尚未确认完成 | size=12 color=#888888")
+    success = state.get("last_success")
+    print(f"上次确认抓取完成 {fmt_time(success) if success else '暂无'} | size=12 color=#888888")
+    message = state.get("last_error", "")
+    if message:
+        print(f"抓取失败 {label(message)} | size=12 color=red")
+        if any(k in message.lower() for k in ("assistive", "辅助功能", "-1719", "25211", "listen event")):
+            for name, suffix in [("辅助功能", "Accessibility"), ("自动化", "Automation")]:
+                print(
+                    f"打开{name}设置 | bash=/usr/bin/open param1=x-apple.systempreferences:com.apple.preference.security?Privacy_{suffix} terminal=false"
+                )
 
-    if cache.get("last_error"):
-        message = str(cache["last_error"])
-        print(f"抓取失败: {message} | size=12 color=red")
-        lowered = message.lower()
-        if any(k in lowered for k in ("assistive", "-1719", "25211", "listen event")):
-            print("需要给 SwiftBar 开启「辅助功能」权限 | size=12 color=red")
-            print(
-                "打开辅助功能设置 | bash=/usr/bin/open "
-                "param1=x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility "
-                "terminal=false"
-            )
-            print(
-                "打开自动化设置 | bash=/usr/bin/open "
-                "param1=x-apple.systempreferences:com.apple.preference.security?Privacy_Automation "
-                "terminal=false"
-            )
+
+def main():
+    if "--click" in sys.argv:
+        handle_refresh()
+        return
+    if take_request():
+        # Return menu output immediately. Only the worker waits for completion.
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--click"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    render()
 
 
 if __name__ == "__main__":

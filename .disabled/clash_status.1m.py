@@ -38,6 +38,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
+base = Path(__file__).resolve().parent
+if base.name in (".disabled", ".archive", ".argos"):
+    base = base.parent
+sys.path.insert(0, str(base / ".lib"))
+from bar import cache_json, label as safe_label, plugin_dir, quote, read_json
+import time
+
+DELAY_CACHE = plugin_dir("cache", __file__) / "manual_latency.json"
+
 # -----------------------------------------------------------------------------
 # 配置
 # -----------------------------------------------------------------------------
@@ -113,9 +122,9 @@ def last_history_delay(proxy_info: dict) -> Optional[int]:
 def extract_flag(text: str) -> str:
     """从文本开头提取国旗/地区旗 emoji；没有则返回地球图标。"""
     if not text:
-        return "🌐"
+        return ""
     m = re.search(r"[\U0001F1E6-\U0001F1FF]{2}", text)
-    return m.group(0) if m else "🌐"
+    return m.group(0) if m else ""
 
 
 def display_name(name: str) -> str:
@@ -167,7 +176,7 @@ def format_speed(n: int) -> str:
 
 
 def escape_swiftbar(s: str) -> str:
-    return s.replace("|", "\\|").replace("\n", " ")
+    return safe_label(s)
 
 
 def sample_traffic(secret: str, timeout: float = 3.0) -> dict:
@@ -225,7 +234,7 @@ def main():
     proxy_map = proxies.get("proxies", {})
     group_info = proxy_map.get(CLASH_GROUP)
     if not group_info or group_info.get("type") != "Selector":
-        print(f"🌐 {CLASH_GROUP}? | refresh=true size=13 color=#888888")
+        print(f" {CLASH_GROUP}? | refresh=true size=13 color=#888888")
         print("---")
         print(f"未找到 Selector 组: {CLASH_GROUP} | color=red refresh=true")
         return
@@ -270,6 +279,7 @@ def main():
 
     # 6) 可切换成员（平铺展示，不折叠；含直连）
     print("切换地区组 | font='Sarasa Mono SC' size=13 color=#888888 refresh=true")
+    manual = read_json(DELAY_CACHE)
     for member in group_info.get("all", []):
         if member == "REJECT":
             continue
@@ -286,14 +296,14 @@ def main():
         if direct:
             # 直连不测速，也就没有延迟可言
             mdelay = None
-            label = f"{marker}🌐 {display_name(member)}".strip()
+            label = f"{marker} {display_name(member)}".strip()
         elif is_current:
             mdelay = delay  # 复用标题那次实测结果
         else:
             # 优先用 clash 自己维护的 history，避免每次刷新都实测一遍
             mdelay = last_history_delay(member_info)
-            if mdelay is None:
-                mdelay = proxy_delay(member, secret)
+            if manual.get("member") == member and 0 <= time.time() - manual.get("ts", 0) < 300:
+                mdelay = manual.get("delay")
 
         if not direct:
             name_clean = re.sub(r"[\U0001F1E6-\U0001F1FF]{2}", "", member).strip()
@@ -303,23 +313,34 @@ def main():
         color = latency_color(mdelay)
 
         if is_current:
-            line = f"{label} | font='Sarasa Mono SC' size=13 color={color} refresh=true"
+            line = f"{safe_label(label)} | font='Sarasa Mono SC' size=13 color={color} refresh=true"
         else:
             b64 = encode_node(member)
             line = (
-                f"{label} | bash={sys.executable} "
-                f"param1={SCRIPT_PATH} param2=--switch param3={b64} "
+                f"{safe_label(label)} | bash={quote(sys.executable)} "
+                f"param1={quote(SCRIPT_PATH)} param2=--switch param3={b64} "
                 f"terminal=false refresh=true color={color}"
             )
         print(line)
 
     print("---")
-    print(f"刷新 | refresh=true terminal=false bash={sys.executable} param1={SCRIPT_PATH}")
+    print("按需测速 | size=12")
+    for member in group_info.get("all", []):
+        info = proxy_map.get(member, {})
+        if is_direct(member, info) or member in ("REJECT", current) or info.get("type") == "Reject" or any(k in member for k in SKIP_KEYWORDS):
+            continue
+        print(f"-- {safe_label(member)} | bash={quote(sys.executable)} param1={quote(SCRIPT_PATH)} "
+              f"param2=--measure param3={encode_node(member)} terminal=false refresh=true")
+    print("刷新 | refresh=true")
     print(f"Clash Dashboard | href=http://{CLASH_HOST}/ui#/")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 2 and sys.argv[1] == "--switch":
+    if len(sys.argv) > 2 and sys.argv[1] == "--measure":
+        target = decode_node(sys.argv[2])
+        delay = proxy_delay(target, load_secret())
+        cache_json(DELAY_CACHE, {"member": target, "delay": delay, "ts": time.time()})
+    elif len(sys.argv) > 2 and sys.argv[1] == "--switch":
         target = decode_node(sys.argv[2])
         ok = switch_selection(CLASH_GROUP, target, load_secret())
         if not ok:

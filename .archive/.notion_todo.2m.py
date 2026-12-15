@@ -36,7 +36,14 @@ from pathlib import Path
 os.environ.setdefault("NO_PROXY", "api.notion.com")
 
 CREDENTIALS_PATH = Path.home() / ".swiftbar" / "notion_todo_credentials.json"
-CACHE_PATH = Path.home() / ".swiftbar" / "notion_todo_cache.json"
+
+base = Path(__file__).resolve().parent
+if base.name in (".disabled", ".archive", ".argos"):
+    base = base.parent
+sys.path.insert(0, str(base / ".lib"))
+from bar import cache_json, label, plugin_dir
+
+CACHE_PATH = plugin_dir("cache", str(Path(__file__).with_name("notion_todo.2m.py"))) / "notion_todo_cache.json"
 NOTION_API = "https://api.notion.com/v1"
 NOTION_VERSION = "2025-09-03"
 
@@ -74,12 +81,7 @@ def save_cache(active, completed, error=None):
         "last_sync": datetime.now(timezone.utc).isoformat(),
         "error": str(error) if error else None,
     }
-    try:
-        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    cache_json(CACHE_PATH, data)
 
 
 def notion_request(creds, path, method="GET", body=None):
@@ -113,6 +115,20 @@ def _not_hidden_filter(creds, base_filter):
     }
 
 
+def query_all(creds, source, body):
+    results, cursors = [], set()
+    while True:
+        page = notion_request(creds, f"/data_sources/{source}/query", method="POST", body=body)
+        results.extend(page.get("results", []))
+        if not page.get("has_more"):
+            return results
+        cursor = page.get("next_cursor")
+        if not cursor or cursor in cursors:
+            raise ValueError("分页游标无效，未覆盖完整缓存")
+        cursors.add(cursor)
+        body = {**body, "start_cursor": cursor}
+
+
 def get_active_tasks(creds):
     data_source_id = creds["data_source_id"]
     done_prop = creds.get("done_property", "Done")
@@ -124,8 +140,7 @@ def get_active_tasks(creds):
         "sorts": [{"timestamp": "created_time", "direction": "descending"}],
         "page_size": 100,
     }
-    resp = notion_request(creds, f"/data_sources/{data_source_id}/query", method="POST", body=body)
-    return resp.get("results", [])
+    return query_all(creds, data_source_id, body)
 
 
 def get_completed_tasks(creds):
@@ -139,8 +154,7 @@ def get_completed_tasks(creds):
         "sorts": [{"timestamp": "last_edited_time", "direction": "descending"}],
         "page_size": 100,
     }
-    resp = notion_request(creds, f"/data_sources/{data_source_id}/query", method="POST", body=body)
-    return resp.get("results", [])
+    return query_all(creds, data_source_id, body)
 
 
 def get_task_title(task):
@@ -220,7 +234,7 @@ def remove_task(creds, page_id):
 
 
 def escape_swiftbar(s):
-    return s.replace("|", "\\|").replace("\n", " ")
+    return label(s)
 
 
 def quote_path(s):

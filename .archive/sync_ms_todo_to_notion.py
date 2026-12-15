@@ -23,7 +23,14 @@ from pathlib import Path
 os.environ.setdefault("NO_PROXY", "api.notion.com")
 
 CREDENTIALS_PATH = Path.home() / ".swiftbar" / "notion_todo_credentials.json"
-EXPORT_PATH = Path(__file__).parent / "ms_todo_export.json"
+
+base = Path(__file__).resolve().parent
+if base.name in (".disabled", ".archive", ".argos"):
+    base = base.parent
+sys.path.insert(0, str(base / ".lib"))
+from bar import plugin_dir
+
+EXPORT_PATH = plugin_dir("data", base / "notion_todo.2m.py") / "ms_todo_export.json"
 NOTION_API = "https://api.notion.com/v1"
 NOTION_VERSION = "2025-09-03"
 

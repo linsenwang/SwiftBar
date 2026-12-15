@@ -7,54 +7,37 @@
 # <swiftbar.hideSwiftBar>true</swiftbar.hideSwiftBar>
 """
 SwiftBar 吃药记录插件
-- 菜单栏左侧显示沃克，右侧显示阿莫西林
+- 本机配置保存在 ~/.config/swiftbar/medication.json
 - 下拉栏点击 +1 记录吃药，显示已吃数量、整板余数
 - 自动显示 早/午/晚 服用情况
 - 一键复制当前情况到剪贴板
 文件名建议：medication.1h.py（每小时自动刷新）
 """
 
-import json
 import os
 import subprocess
 import sys
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
-MEDS = {
-    "wk": {
-        "name": "沃克",
-        "count": 20,           # 初始已吃数量
-        "schedule": ["早", "晚"],
-        "mod": 7,              # 一板数量
-    },
-    "amxl": {
-        "name": "阿莫西林",
-        "count": 30,           # 初始已吃数量
-        "schedule": ["早", "午", "晚"],
-        "mod": 10,
-    },
-}
 
-PERIOD_HOURS = {
-    "早": (4, 11),
-    "午": (11, 17),
-    "晚": (17, 4),  # 跨天：17:00 ~ 次日 04:00
-}
+base = Path(__file__).resolve().parent
+if base.name in (".disabled", ".archive", ".argos"):
+    base = base.parent
+sys.path.insert(0, str(base / ".lib"))
+from bar import lock, plugin_dir, read_json, write_json
 
-# 全天吃药顺序（药品 key, 时段），按你期望的服用顺序排列
-DOSE_SEQUENCE = [
-    ("wk", "早"),
-    ("amxl", "早"),
-    ("amxl", "午"),
-    ("wk", "晚"),
-    ("amxl", "晚"),
-]
+settings = read_json(Path.home() / ".config/swiftbar/medication.json")
+MEDS = settings.get("MEDS", {})
+DOSE_SEQUENCE = settings.get("DOSE_SEQUENCE", [])
+STATE_PATH = plugin_dir("data", __file__) / "medication_state.json"
 
-STATE_FILE_NAME = "medication_state.json"
+
+class StateUnavailable(Exception):
+    pass
 
 
 def remaining_slots(count, mod):
@@ -65,45 +48,30 @@ def remaining_slots(count, mod):
 # ---------------------------------------------------------------------------
 # 状态文件路径
 # ---------------------------------------------------------------------------
-def get_state_path():
-    # 固定存在脚本同目录，方便手动查看/修改
-    p = Path(__file__).resolve().parent
-    p.mkdir(parents=True, exist_ok=True)
-    return p / STATE_FILE_NAME
-
-
 def load_state():
-    path = get_state_path()
-    if path.exists():
+    state = read_json(STATE_PATH)
+    if not MEDS or not DOSE_SEQUENCE:
+        raise StateUnavailable("请检查本机 medication.json 配置")
+    for key in MEDS:
+        entry = state.get(key)
+        if not isinstance(entry, dict) or type(entry.get("count")) is not int or not isinstance(entry.get("doses"), list):
+            raise StateUnavailable("记录缺失或损坏，请检查本地备份")
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                state = json.load(f)
-            # 兼容旧数据结构
-            for key, med in MEDS.items():
-                if key not in state:
-                    state[key] = {"count": med["count"], "doses": []}
-                if "doses" not in state[key]:
-                    state[key]["doses"] = []
-            return state
-        except Exception:
-            pass
-
-    # 首次创建时，把当前时段标记为已服用（贴合“现在是早上吃过之后”的初始状态）
-    now = datetime.now().astimezone()
-    cur_period, _ = current_period(now)
-    return {
-        key: {
-            "count": med["count"],
-            "doses": [now.isoformat()] if cur_period in med["schedule"] else [],
-        }
-        for key, med in MEDS.items()
-    }
+            if any(datetime.fromisoformat(ts).tzinfo is None for ts in entry["doses"]):
+                raise ValueError
+        except (ValueError, TypeError):
+            raise StateUnavailable("记录时间异常，请检查本地备份") from None
+    return state
 
 
 def save_state(state):
-    path = get_state_path()
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+    write_json(STATE_PATH, state)
+
+
+def initialize():
+    # An explicit action only. Never overwrite a damaged record.
+    if MEDS and DOSE_SEQUENCE and not STATE_PATH.exists():
+        save_state({key: {"count": 0, "doses": []} for key in MEDS})
 
 
 # ---------------------------------------------------------------------------
@@ -184,8 +152,7 @@ def next_sequence_dose(state, ref_date):
         key, period = DOSE_SEQUENCE[idx]
         if not is_taken_in_period(state.get(key, {}).get("doses", []), ref_date, period):
             return idx, key, period
-    # 全部完成，回到下一轮第一个
-    return 0, DOSE_SEQUENCE[0][0], DOSE_SEQUENCE[0][1]
+    return None, None, None
 
 
 def forward_dose():
@@ -194,6 +161,8 @@ def forward_dose():
     now = datetime.now().astimezone()
     _, ref_date = current_period(now)
     _, key, period = next_sequence_dose(state, ref_date)
+    if key is None:
+        return
     start, _ = period_window(ref_date, period)
     state[key]["count"] += 1
     state[key]["doses"].append((start + timedelta(minutes=1)).isoformat())
@@ -284,7 +253,7 @@ def print_menu():
 
     # 菜单栏标题：根据最后一个已完成项，显示序列中下一个该吃的项目
     _, key, period = next_sequence_dose(state, ref_date)
-    title = f"{MEDS[key]['name'][:1]}{period}"
+    title = f"{MEDS[key]['name'][:1]}{period}" if key else "已记录"
     print(
         f"{title} | bash=\"{script_path()}\" param1=forward terminal=false "
         f"refresh=true dropdown=false tooltip=点击前进，右键后退"
@@ -328,7 +297,9 @@ def main():
 
     if args:
         action = args[0]
-        if action == "increment" and len(args) >= 2 and args[1] in MEDS:
+        if action == "initialize":
+            initialize()
+        elif action == "increment" and len(args) >= 2 and args[1] in MEDS:
             increment_med(args[1])
         elif action == "copy":
             copy_current()
@@ -342,5 +313,17 @@ def main():
     print_menu()
 
 
+def run():
+    try:
+        with lock(STATE_PATH.with_suffix(".lock")):
+            main()
+    except (StateUnavailable, OSError) as exc:
+        print("记录未知 | color=#FF9500 refresh=true")
+        print("---")
+        print(f"{exc} | refresh=true")
+        if MEDS and DOSE_SEQUENCE and not STATE_PATH.exists():
+            print(f'确认从空记录开始 | bash="{script_path()}" param1=initialize terminal=false refresh=true')
+
+
 if __name__ == "__main__":
-    main()
+    run()

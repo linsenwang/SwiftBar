@@ -75,7 +75,14 @@ from typing import Optional
 # -----------------------------------------------------------------------------
 URL = "https://www.nobelprize.org/"
 SCRIPT_PATH = Path(__file__).resolve()
-CACHE_PATH = Path.home() / ".cache" / "swiftbar" / "nobel_prize_countdown.json"
+
+base = Path(__file__).resolve().parent
+if base.name in (".disabled", ".archive", ".argos"):
+    base = base.parent
+sys.path.insert(0, str(base / ".lib"))
+from bar import cache_json, label as safe_label, plugin_dir
+
+CACHE_PATH = plugin_dir("cache", __file__) / "nobel_prize_countdown.json"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -135,7 +142,7 @@ PRIZE_LABELS = (
 # -----------------------------------------------------------------------------
 def esc(text: str) -> str:
     """SwiftBar 只用第一个 "|" 切分标题和参数，标题里的竖线得转义。"""
-    return str(text).replace("|", "\\|").replace("\n", " ")
+    return safe_label(text)
 
 
 def attr(tag: str, name: str) -> str:
@@ -263,13 +270,7 @@ def load_cache() -> dict:
 
 
 def save_cache(data: dict) -> dict:
-    try:
-        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CACHE_PATH.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except Exception:
-        pass
+    cache_json(CACHE_PATH, data)
     return data
 
 
@@ -283,6 +284,8 @@ def cache_age(cache: dict) -> float:
 def needs_fetch(cache: dict) -> bool:
     if not cache:
         return True
+    if cache.get("error"):
+        return time.time() - cache.get("failed_at", 0) >= TTL_ERROR
     age = cache_age(cache)
     if cache.get("status") == "ok" and cache.get("due"):
         try:
@@ -372,7 +375,7 @@ def print_menu(cache: dict, error: str) -> None:
     elif due is None:
         print(line(f"{label} --", "size=13", "refresh=true"))
     elif passed:
-        print(line(f"{label} 已公布", "size=13", "refresh=true"))
+        print(line(f"{label} 待确认", "size=13", "refresh=true"))
     else:
         left = int((due - now).total_seconds())
         print(line(f"{label} 剩{left_text(left)}", "size=13", "refresh=true"))
@@ -382,7 +385,7 @@ def print_menu(cache: dict, error: str) -> None:
     # --- 详情 ---
     if cache.get("status") == "empty":
         print(line("首页上暂时没有倒计时段", f"size=12 color={COLOR_DIM}"))
-        print(line("多半是本年度奖项已全部公布完", f"size=12 color={COLOR_DIM}"))
+        print(line("请查看官网确认公告", f"size=12 color={COLOR_DIM}"))
     elif due is None:
         print(line("还没取到数据", f"size=12 color={COLOR_ERR}"))
     else:
@@ -390,7 +393,7 @@ def print_menu(cache: dict, error: str) -> None:
         print(line(f"北京时间 {cn_time(due)}", "size=13"))
         if passed:
             print(line(
-                f"公布时间已过，页面此刻显示「{cache.get('live') or 'Live'}」",
+                "预定时间已过，尚未核实公告，请查看官网",
                 f"size=12 color={COLOR_ERR}",
             ))
         print(line(f"站点原文 {cache.get('due_raw') or ''}", f"size=12 color={COLOR_DIM}"))
@@ -417,7 +420,7 @@ def main() -> None:
     args = parser.parse_args()
 
     cache = load_cache()
-    error = ""
+    error = cache.get("error", "")
 
     if args.raw:
         print(json.dumps(cache, ensure_ascii=False, indent=2))
@@ -426,10 +429,12 @@ def main() -> None:
     if args.refresh or needs_fetch(cache):
         try:
             cache = save_cache(fetch_remote())
+            error = ""
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
             if cache:
                 cache["error"] = error
+                cache["failed_at"] = time.time()
                 save_cache(cache)
 
     print_menu(cache, error)

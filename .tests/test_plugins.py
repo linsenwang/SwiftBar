@@ -1,0 +1,413 @@
+"""Offline regression tests. Every action uses mocks or a temporary home."""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import plistlib
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch, Mock, call
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / ".lib"))
+import balances
+import bar
+import caiyun
+import kimi
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location("test_plugin", ROOT / name)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def output(fn, *args):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        fn(*args)
+    return buf.getvalue()
+
+
+class Isolated(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        env = patch.dict(
+            os.environ,
+            HOME=temp.name,
+            SWIFTBAR_PLUGIN_CACHE_PATH=str(self.root / "cache"),
+            SWIFTBAR_PLUGIN_DATA_PATH=str(self.root / "data"),
+            XDG_CONFIG_HOME=str(self.root / ".config"),
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ("CAIYUN_TOKEN", "CAIYUN_LAT", "CAIYUN_LNG"):
+            os.environ.pop(key, None)
+        http = patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network"))
+        http.start()
+        self.addCleanup(http.stop)
+
+    def test_imports(self):
+        paths = [p for d in (".", ".disabled", ".archive", ".argos") for p in (ROOT / d).glob("*.py")]
+        self.assertGreaterEqual(len(paths), 20)
+        for path in paths:
+            with self.subTest(path=path):
+                load(path)
+
+    def test_syntax_and_paths(self):
+        subprocess.run(["/bin/zsh", "-n", str(ROOT / "hearing.5m.sh")], check=True)
+        self.assertEqual(bar.label("a | b\nc"), "a ｜ b c")
+        self.assertEqual(bar.quote("a b"), "'a b'")
+        self.assertEqual(bar.plugin_dir("cache"), self.root / "cache")
+        with bar.lock(self.root / "run.lock"):
+            with bar.lock(self.root / "run.lock", wait=False) as got_it:
+                self.assertFalse(got_it)
+
+
+class Weather(Isolated):
+    def setUp(self):
+        super().setUp()
+        self.now = datetime(2026, 12, 16, 10, 15, tzinfo=caiyun.BJT)
+        self.data = {
+            "status": "ok",
+            "server_time": self.now.timestamp(),
+            "result": {
+                "realtime": {"temperature": 5, "humidity": 0.65, "skycon": "CLEAR_DAY"},
+                "hourly": {"temperature": [{"datetime": f"2026-12-16 {h}:00", "value": h} for h in (11, 12)]},
+            },
+        }
+
+    def test_first_hour_and_no_wind(self):
+        lines = caiyun.render(self.data, self.now.timestamp())
+        self.assertIn("11:00", lines)
+        self.assertNotIn("---\n---", lines)
+        self.assertEqual(caiyun.apparent_temperature(5, 0.65, 0), 5)
+        self.assertLess(caiyun.apparent_temperature(5, 0.65, 4), 5)
+
+    def test_rain_time(self):
+        self.data["result"]["minutely"] = {"status": "ok", "precipitation_2h": [0] * 15 + [1] * 105}
+        menu = caiyun.render(self.data, self.now.timestamp())
+        self.assertIn("🌧 10:30", menu.splitlines()[0])
+        self.assertIn("image=iVBOR", menu)
+        self.assertNotIn("image=", caiyun.render(self.data, self.now.timestamp(), cached=True))
+
+    def test_fallback_and_switch_location(self):
+        bar.write_json(self.root / ".config/swiftbar/caiyun.json", dict(lng=10, lat=20, token="localtest"))
+        with (
+            patch.object(
+                caiyun,
+                "fetch_weather",
+                side_effect=[
+                    self.data,
+                    {"status": "ok", "result": {"realtime": {"temperature": None}}},
+                    OSError(),
+                ],
+            ),
+            patch.object(time, "time", return_value=self.now.timestamp()),
+        ):
+            self.assertIn("11:00", output(caiyun.main))
+            self.assertIn("缓存于", output(caiyun.main))
+            os.environ["CAIYUN_LNG"] = "30"
+            self.assertIn("获取天气失败", output(caiyun.main))
+
+    def test_incomplete_payload(self):
+        for data in (
+            {},
+            {"status": "ok", "result": {}},
+            {"status": "ok", "result": {"realtime": {"temperature": None}}},
+        ):
+            with self.assertRaises(ValueError):
+                caiyun.render(data, self.now.timestamp())
+
+
+class Codex(Isolated):
+    def setUp(self):
+        super().setUp()
+        self.m = load("codex_usage.5m.py")
+
+    def sample(self, length, used=60):
+        return {
+            "rateLimits": {"primary": dict(usedPercent=used, windowDurationMins=length, resetsAt=length * 30)}
+        }
+
+    def test_single_and_exhausted(self):
+        for minutes, want, omit in [(300, "H 60%", "W "), (10080, "W 60% +10%", "H ")]:
+            saved = {"windows": self.m.parse_windows(self.sample(minutes))}
+            title = output(self.m.render, saved, 0).splitlines()[0]
+            self.assertIn(want, title)
+            self.assertNotIn(omit, title)
+        data = self.sample(10080, 100)
+        data["rateLimits"]["secondary"] = self.sample(300)["rateLimits"]["primary"]
+        saved = {"windows": self.m.parse_windows(data)}
+        self.assertNotIn("H 剩余", output(self.m.render, saved, 0))
+        self.assertIn("待更新", output(self.m.render, saved, 400000))
+
+    def test_trend_and_reset(self):
+        self.assertEqual(self.m.trend([[0, 1], [60, 2]], 98, 1000), [])
+        self.assertIn("预计提前", " ".join(self.m.trend([[0, 10], [86400, 80]], 20, 86400)))
+        self.assertIn("可用至", " ".join(self.m.trend([[0, 10], [86400, 20]], 80, 86400)))
+        old = {"windows": {"10080": {"used": 55, "reset": 345600}}, "history": [[0, 55]]}
+        self.assertEqual(self.m.history_for(old, {"used": 60, "reset": 432000}, 86400), [[86400, 60]])
+
+    def test_cache(self):
+        with (
+            patch.object(self.m, "fetch_usage", side_effect=[self.sample(10080), TimeoutError()]),
+            patch.object(time, "time", return_value=2000),
+        ):
+            self.assertIn("W 60%", output(self.m.main))
+            self.assertIn("缓存于", output(self.m.main))
+        self.assertNotIn("rateLimits", self.m.CACHE.read_text())
+
+    def test_close_server(self):
+        server = Mock()
+        server.poll.return_value = None
+        self.m.close_server(server)
+        server.stdin.close.assert_called_once()
+        server.kill.assert_not_called()
+        server.wait.side_effect = [
+            subprocess.TimeoutExpired("mock", 1),
+            subprocess.TimeoutExpired("mock", 1),
+            0,
+        ]
+        self.m.close_server(server)
+        server.terminate.assert_called_once()
+        server.kill.assert_called_once()
+
+
+class Local(Isolated):
+    def setUp(self):
+        super().setUp()
+        self.n = load("netnewswire_unread.5m.py")
+
+    def test_account_failure_preserves_last_count(self):
+        self.n.ACCOUNTS_DIR.mkdir(parents=True)
+        self.assertTrue(output(self.n.render).startswith("?"))
+        directory = self.n.ACCOUNTS_DIR / "A"
+        directory.mkdir()
+        (directory / "Settings.plist").write_bytes(plistlib.dumps({"isActive": True, "name": "A | B"}))
+        con = sqlite3.connect(str(directory / "DB.sqlite3"))
+        con.executescript(
+            "CREATE TABLE articles(articleID); CREATE TABLE statuses(articleID,read); INSERT INTO articles VALUES(1); INSERT INTO statuses VALUES(1,0);"
+        )
+        con.close()
+        result = output(self.n.render)
+        self.assertTrue(result.startswith("1 |"))
+        self.assertIn("A ｜ B", result)
+        (directory / "DB.sqlite3").unlink()
+        self.assertTrue(output(self.n.render).startswith("1 ·"))
+        self.assertIn("缓存于", output(self.n.render))
+
+    def test_verified_refresh(self):
+        n = self.n
+        n.active_accounts = lambda: [("demo", "db")]
+        n.refresh = Mock()
+        n.trigger_refresh = lambda: (True, "")
+        n.fetch_marker = Mock(side_effect=[10, 10, 11])
+        with patch.object(time, "time", return_value=11), patch.object(time, "sleep") as delay:
+            n.handle_refresh()
+        self.assertEqual(bar.read_json(n.STATE_PATH)["last_success"], 11)
+        self.assertIn(call(2), delay.call_args_list)
+        n.wait_for_completion = lambda *_: None
+        n.fetch_marker = lambda _: 11
+        n.handle_refresh()
+        self.assertTrue(bar.read_json(n.STATE_PATH)["pending"])
+        self.assertEqual(bar.read_json(n.STATE_PATH)["last_success"], 11)
+        n.REQUEST_PATH.parent.mkdir(parents=True, exist_ok=True)
+        n.REQUEST_PATH.write_text(str(time.time()))
+        self.assertTrue(n.take_request())
+        self.assertFalse(n.take_request())
+
+    def test_delayed_refresh_completion(self):
+        n = self.n
+        state = {"last_request": 20, "pending": True}
+        bar.write_json(n.STATE_PATH, state)
+        n.active_accounts = lambda: [("demo", "db")]
+        n.fetch_marker = lambda path: 18
+        self.assertTrue(n.reconcile_pending(state)["pending"])
+        n.fetch_marker = lambda path: 42
+        self.assertEqual(n.reconcile_pending(state)["last_success"], 42)
+        self.assertFalse(bar.read_json(n.STATE_PATH)["pending"])
+
+    def test_betterdisplay_expiry(self):
+        b = load("betterdisplay_reinit.py")
+        bar.write_json(b.STATE_PATH, {"ts": time.time(), "ok": True})
+        self.assertIn("Mi ✓", output(b.render))
+        with patch.object(b, "refresh") as refresh, patch.object(time, "sleep"):
+            b.clear_after(10)
+            refresh.assert_not_called()
+            b.clear_after(bar.read_json(b.STATE_PATH)["ts"])
+            refresh.assert_called_once_with("betterdisplay_reinit")
+
+
+class Disabled(Isolated):
+    def test_midnight_and_topup(self):
+        now = datetime(2026, 12, 1, 2, tzinfo=balances.BJT)
+        records = [(now - timedelta(hours=n), v) for n, v in [(3, 100), (2, 96), (1, 110), (0, 109)]]
+        report = balances.summarize(records, now)
+        self.assertEqual([report[k] for k in ("today", "month", "week")], [5, 5, 5])
+        self.assertEqual(report["daily"][now.date()], 5)
+        f = self.root / "balance.jsonl"
+        balances.update_records(f, 100, now)
+        self.assertEqual(len(balances.update_records(f, 100, now)), 1)
+        self.assertEqual(len(balances.update_records(f, None, now)), 1)
+
+    def test_provider_isolation(self):
+        path = self.root / "config.toml"
+        path.write_text('[providers.deepseek]\n[providers.other]\napi_key="fake-only"\n')
+        with patch.object(balances, "CONFIG_PATH", path):
+            with self.assertRaises(ValueError):
+                balances.get_api_key()
+            path.write_text('[providers.deepseek]\napi_key="demo"\n')
+            self.assertEqual(balances.get_api_key(), "demo")
+
+    def test_switch(self):
+        mod = load(".disabled/kimi_switch_model.20m.py")
+        mod.CONFIG_PATH = self.root / "config.toml"
+        raw = '[models."one/name"]\nprovider = "demo"\n[models.two]\nprovider = "alt"\n'
+        mod.CONFIG_PATH.write_text(raw)
+        mod.set_default_model("one/name")
+        self.assertEqual(mod.read_config()[0], "one/name")
+        self.assertEqual((self.root / "config.toml.bak").read_text(), raw)
+        mod.set_default_model("two")
+        self.assertEqual(mod.read_config()[0], "two")
+        with self.assertRaises(ValueError):
+            mod.set_default_model("missing")
+        self.assertEqual(mod.read_config()[0], "two")
+
+    def test_kimi_percentages(self):
+        now = datetime.now(timezone.utc)
+        for limit, period in [(1000, 7 * 86400), (200, 5 * 3600)]:
+            detail = {
+                "used": limit * 0.6,
+                "limit": limit,
+                "resetTime": (now + timedelta(seconds=period / 2)).isoformat(),
+            }
+            val, _, diff = kimi.window(detail, period, now)
+            self.assertEqual((val, diff), ("60%", " +10%"))
+
+    def test_kimi_cache_and_dedup(self):
+        with (
+            patch.object(kimi, "get_web_token", return_value="fake"),
+            patch.object(
+                kimi, "fetch_subscription", return_value={"subscriptionBalance": {}}
+            ) as subscription,
+            patch.object(kimi, "fetch_balance_actions", return_value={"actions": [{"id": "one"}]}) as actions,
+        ):
+            self.assertEqual(kimi.monthly_usage()[1], "")
+            kimi.monthly_usage()
+            subscription.assert_called_once()
+            actions.assert_called_once()
+            kimi.archive_monthly_usage({}, [{"id": "one"}, {"id": "two"}])
+        records = (self.root / "data/kimi_usage_records.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(r)["id"] for r in records], ["one", "two"])
+
+    def test_clash_current_only(self):
+        m = load(".disabled/clash_status.1m.py")
+        m.load_secret = lambda: ""
+        m.api_call = lambda *a, **kw: {
+            "proxies": {m.CLASH_GROUP: {"type": "Selector", "now": "a", "all": ["a", "b", "c", "DIRECT"]}}
+        }
+        m.sample_traffic = lambda s: {}
+        m.proxy_delay = Mock(return_value=23)
+        text = output(m.main)
+        m.proxy_delay.assert_called_once_with("a", "")
+        self.assertEqual(text.count("--measure"), 2)
+        self.assertIn("--switch", text)
+
+    def test_btt_backup_and_restore(self):
+        m = load(".disabled/btt_triggers.10m.py")
+        m.btt_running = lambda: True
+        values = {"a": 1, "b": 0}
+        m.all_triggers = lambda: [(k, {"BTTEnabled": v}, None) for k, v in values.items()]
+        m.set_enabled = Mock(side_effect=lambda k, v: (values.update({k: v}) is None, ""))
+        with patch.object(sys, "argv", ["btt", "--all-on"]):
+            self.assertEqual(m.main(), 0)
+        m.set_enabled.assert_called_once_with("b", 1)
+        with patch.object(sys, "argv", ["btt", "--restore"]):
+            self.assertEqual(m.main(), 0)
+        self.assertEqual(values, {"a": 1, "b": 0})
+
+
+class Archived(Isolated):
+    def test_unknown_state_and_explicit_init(self):
+        m = load(".archive/medication.1h.py")
+        m.MEDS = {"demo": {"count": 7, "name": "示例", "mod": 5, "schedule": ["早"]}}
+        m.DOSE_SEQUENCE = [("demo", "早")]
+        with patch.object(sys, "argv", ["plugin"]):
+            self.assertIn("记录未知", output(m.run))
+            self.assertFalse(m.STATE_PATH.exists())
+            m.initialize()
+            self.assertEqual(m.load_state()["demo"], {"count": 0, "doses": []})
+            m.STATE_PATH.write_text("broken")
+            self.assertIn("记录未知", output(m.run))
+            m.initialize()
+            self.assertEqual(m.STATE_PATH.read_text(), "broken")
+
+    def test_flash_timer(self):
+        m = load(".archive/taobao_flash_status.1m.py")
+        state = {"enabled": True}
+        m.record_status(state, "已送达")
+        self.assertTrue(state.get("completed_at"))
+        state["completed_at"] = (datetime.now(m.BJT) - timedelta(minutes=31)).isoformat()
+        m.record_status(state, "已送达")
+        self.assertFalse(m.maybe_auto_pause(state)["enabled"])
+        m.record_status(state, "配送中")
+        self.assertFalse(state.get("completed_at"))
+        m.save_cache({"status": "test", "ocr_text": "demo"})
+        self.assertNotIn("ocr_text", m.load_cache())
+
+    def test_notion_pages(self):
+        m = load(".archive/.notion_todo.2m.py")
+        for fn in [m.get_active_tasks, m.get_completed_tasks]:
+            m.notion_request = Mock(
+                side_effect=[
+                    {"results": list(range(100)), "has_more": True, "next_cursor": "abc"},
+                    {"results": [100]},
+                ]
+            )
+            self.assertEqual(len(fn({"data_source_id": "test"})), 101)
+            self.assertEqual(m.notion_request.call_args.kwargs["body"]["start_cursor"], "abc")
+        m.notion_request = Mock(return_value={"results": [], "has_more": True, "next_cursor": "abc"})
+        with self.assertRaises(ValueError):
+            m.get_active_tasks({"data_source_id": "test"})
+
+    def test_beta_one_request(self):
+        m = load(".archive/kimi_beta_mode.2m.py")
+        m.get_web_token = lambda: "fake"
+        m.fetch_beta_status = Mock(return_value={"beta": {}})
+        output(m.main)
+        m.fetch_beta_status.assert_called_once()
+
+    def test_countdown(self):
+        m = load(".archive/nobel_countdown.1m.py")
+        cache = {"status": "ok", "due": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()}
+        self.assertIn("待确认", output(m.print_menu, cache, "").splitlines()[0])
+        cache.update(error="demo", failed_at=time.time())
+        self.assertFalse(m.needs_fetch(cache))
+
+    def test_pm2_fallback(self):
+        m = load(".archive/capswriter.5s.py")
+        m.STATUS_FILE = self.root / "status.json"
+        m.pm2_run = Mock(return_value=Mock(stdout="[]", returncode=0))
+        bar.write_json(m.STATUS_FILE, {"timestamp": time.time(), "recording": True})
+        self.assertTrue(m.client_status()[1])
+        m.pm2_run.assert_not_called()
+        m.STATUS_FILE.unlink()
+        m.client_status()
+        m.client_status()
+        m.pm2_run.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

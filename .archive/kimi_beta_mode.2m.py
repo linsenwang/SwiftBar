@@ -171,24 +171,19 @@ def refresh_token_via_webbridge() -> str:
     return token
 
 
-def get_valid_token(allow_refresh: bool = True) -> str:
-    """获取有效 token；过期且允许刷新时自动通过 WebBridge 更新。"""
+def get_status():
+    token = get_web_token()
     try:
-        token = get_web_token()
-        fetch_beta_status(token)
-        return token
-    except urllib.error.HTTPError as e:
-        if e.code == 401 and allow_refresh:
-            refresh_token_via_webbridge()
-            token = get_web_token()
-            fetch_beta_status(token)
-            return token
-        raise
+        return token, fetch_beta_status(token)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 401:
+            raise
+        token = refresh_token_via_webbridge()
+        return token, fetch_beta_status(token)
 
 
 def toggle_beta_mode():
-    token = get_valid_token()
-    beta = fetch_beta_status(token)
+    token, beta = get_status()
     current = beta.get("beta", {}).get("selectedModel", "")
     target = "k2.7-code" if current == "k2.7-code-highspeed" else "k2.7-code-highspeed"
     select_beta_model(target, token)
@@ -218,8 +213,7 @@ def print_menu(current: str, label: str, target: str, error_msg: str = ""):
 
 def main():
     try:
-        token = get_valid_token(allow_refresh=True)
-        beta = fetch_beta_status(token)
+        _, beta = get_status()
         current = beta.get("beta", {}).get("selectedModel", "")
     except urllib.error.HTTPError as e:
         print("Kβ? | href=https://www.kimi.com/code/beta")

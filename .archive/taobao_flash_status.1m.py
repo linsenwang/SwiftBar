@@ -49,22 +49,26 @@ import time
 import traceback
 from datetime import datetime, timezone, timedelta
 from typing import Optional
+from pathlib import Path
+base = Path(__file__).resolve().parent
+if base.name in (".disabled", ".archive", ".argos"):
+    base = base.parent
+sys.path.insert(0, str(base / ".lib"))
+from bar import cache_json, label as safe_label, lock, plugin_dir, quote, write_json
+
+
 
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-ARCHIVE_DIR = os.path.join(SCRIPT_DIR, ".archive")
+ARCHIVE_DIR = str(base / ".archive")
 HELPER_BIN = os.path.join(ARCHIVE_DIR, "taobao_flash_window_helper")
 OCR_HELPER_BIN = os.path.join(ARCHIVE_DIR, "taobao_flash_ocr_helper")
-CACHE_PATH = os.path.join(ARCHIVE_DIR, "taobao_flash_status.json")
-LOG_PATH = os.path.join(ARCHIVE_DIR, "taobao_flash_status.log")
-STATE_PATH = os.path.join(ARCHIVE_DIR, "taobao_flash_status_state.json")
-LOCK_PATH = os.path.join(ARCHIVE_DIR, "taobao_flash_status.lock")
-
-# 文件锁有效期（秒）。SwiftBar 调度器可能把多次调用积压到同一秒执行，
-# 加锁可以避免并发/连发的实例重复做截图+OCR 这种重活。
-LOCK_TTL_SECONDS = 90
+CACHE_DIR = plugin_dir("cache", __file__)
+CACHE_PATH = CACHE_DIR / "taobao_flash_status.json"
+LOG_PATH = CACHE_DIR / "taobao_flash_status.log"
+STATE_PATH = plugin_dir("data", __file__) / "taobao_flash_status_state.json"
+LOCK_PATH = CACHE_DIR / "taobao_flash_status.lock"
 
 # 窗口查找配置
 WINDOW_KEYWORD = "淘宝闪购"
@@ -135,39 +139,12 @@ BJT = timezone(timedelta(hours=8))
 # ---------------------------------------------------------------------------
 
 def log_debug(msg: str) -> None:
-    """追加调试日志到 .archive/taobao_flash_status.log"""
+    """追加本机调试日志"""
     try:
-        os.makedirs(ARCHIVE_DIR, exist_ok=True)
+        CACHE_DIR.mkdir(exist_ok=True, parents=True, mode=0o700)
         now = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write(f"[{now}] {msg}\n")
-    except Exception:
-        pass
-
-
-def is_lock_active() -> bool:
-    """判断是否有近期实例正在执行重活。"""
-    if not os.path.exists(LOCK_PATH):
-        return False
-    try:
-        mtime = os.path.getmtime(LOCK_PATH)
-        age = datetime.now().timestamp() - mtime
-        return age < LOCK_TTL_SECONDS
-    except Exception:
-        return False
-
-
-def touch_lock() -> None:
-    """标记当前实例开始执行重活。"""
-    os.makedirs(ARCHIVE_DIR, exist_ok=True)
-    with open(LOCK_PATH, "w", encoding="utf-8") as f:
-        f.write(datetime.now(BJT).isoformat())
-
-
-def remove_lock() -> None:
-    """释放文件锁。"""
-    try:
-        os.remove(LOCK_PATH)
     except Exception:
         pass
 
@@ -184,9 +161,14 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    os.makedirs(ARCHIVE_DIR, exist_ok=True)
-    with open(STATE_PATH, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+    write_json(STATE_PATH, state)
+
+
+def record_status(state, status):
+    if status not in TERMINAL_STATUSES:
+        state["completed_at"] = ""
+    elif not state.get("completed_at"):
+        state["completed_at"] = datetime.now(BJT).isoformat()
 
 
 def toggle_enabled() -> bool:
@@ -208,7 +190,7 @@ def maybe_auto_pause(state: dict) -> dict:
         return state
     try:
         completed_dt = datetime.fromisoformat(completed_at)
-        if datetime.now(BJT) - completed_dt > timedelta(minutes=AUTO_PAUSE_AFTER_MINUTES):
+        if datetime.now(BJT) - completed_dt >= timedelta(minutes=AUTO_PAUSE_AFTER_MINUTES):
             state["enabled"] = False
             log_debug("auto-paused after terminal status")
     except Exception:
@@ -374,9 +356,8 @@ def load_cache() -> dict:
 
 
 def save_cache(data: dict) -> None:
-    os.makedirs(ARCHIVE_DIR, exist_ok=True)
-    with open(CACHE_PATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    # The raw OCR is only used in the current menu.
+    cache_json(CACHE_PATH, {k: v for k, v in data.items() if k not in ("ocr_text", "window_title")})
 
 
 def format_menu_title(status: str, eta: str, distance: str, order_count: str) -> str:
@@ -400,7 +381,7 @@ def format_menu_title(status: str, eta: str, distance: str, order_count: str) ->
     return title
 
 
-def main():
+def render(acquired):
     state = load_state()
     state = maybe_auto_pause(state)
 
@@ -409,13 +390,14 @@ def main():
 
     if not state.get("enabled", False):
         # 暂停状态：不截图、不 OCR，菜单栏保持极简
-        print(f"🛒 | font='Sarasa Mono SC' refresh=true size=13")
+        print("🛒 | font='Sarasa Mono SC' refresh=true size=13")
         print("---")
         print("外卖监控已暂停 | font='Sarasa Mono SC' size=13 refresh=true")
-        print(f"{toggle_label} | refresh=true terminal=false bash={__file__} param1=--toggle")
+        print(f"{toggle_label} | refresh=true terminal=false bash={quote(__file__)} param1=--toggle")
         print("---")
-        print(f"查看日志 | bash=/usr/bin/open param1={LOG_PATH} terminal=false")
-        save_state(state)
+        print(f"查看日志 | bash=/usr/bin/open param1={quote(LOG_PATH)} terminal=false")
+        if acquired:
+            save_state(state)
         return
 
     cache = load_cache()
@@ -431,7 +413,7 @@ def main():
 
     # SwiftBar 的调度器不稳定，可能会把多次调用积压到同一秒执行。
     # 如果近期已经有实例在跑重活，本次直接读缓存，避免重复截图/OCR。
-    if is_lock_active():
+    if not acquired:
         log_debug("recent lock found, skipping heavy work and using cache")
         from_cache = True
         status = cache.get("status", "")
@@ -441,7 +423,6 @@ def main():
         ocr_text = cache.get("ocr_text", "")
         window_title = cache.get("window_title", "")
     else:
-        touch_lock()
         work_start = time.time()
         try:
             window = find_window()
@@ -481,11 +462,7 @@ def main():
                 save_cache(cache)
                 log_debug("cache updated")
 
-                # 到达终态时记录完成时间，用于自动暂停
-                if status in TERMINAL_STATUSES:
-                    state["completed_at"] = datetime.now(BJT).isoformat()
-                else:
-                    state["completed_at"] = ""
+                record_status(state, status)
             else:
                 # 截图成功但无法识别状态：保留原缓存
                 log_debug("no status extracted, falling back to cache")
@@ -508,9 +485,9 @@ def main():
         finally:
             elapsed = time.time() - work_start
             log_debug(f"work elapsed {elapsed:.2f}s")
-            remove_lock()
 
-    save_state(state)
+    if acquired:
+        save_state(state)
 
     # 菜单栏标题（末尾追加更新分钟）
     title = format_menu_title(status, eta, distance, order_count)
@@ -540,7 +517,7 @@ def main():
             pass
 
     if window_title:
-        print(f"窗口: {window_title} | font='Sarasa Mono SC' size=12 color=#888888 refresh=true")
+        print(f"窗口: {safe_label(window_title)} | font='Sarasa Mono SC' size=12 color=#888888 refresh=true")
 
     if from_cache:
         print("窗口未在前台，显示缓存状态 | font='Sarasa Mono SC' size=12 color=#888888 refresh=true")
@@ -550,7 +527,7 @@ def main():
         print(f"⚠️ {error_msg} | color=red font='Sarasa Mono SC' size=13 refresh=true")
 
     print("---")
-    print(f"{toggle_label} | refresh=true terminal=false bash={__file__} param1=--toggle")
+    print(f"{toggle_label} | refresh=true terminal=false bash={quote(__file__)} param1=--toggle")
     print("刷新 | refresh=true terminal=false")
 
     # 完整 OCR 原文（折叠子菜单）
@@ -560,14 +537,20 @@ def main():
             line = line.strip()
             if line:
                 # SwiftBar 子菜单以 -- 开头
-                print(f"-- {line} | font='Sarasa Mono SC' size=12 refresh=true")
+                print(f"-- {safe_label(line)} | font='Sarasa Mono SC' size=12 refresh=true")
 
     print("---")
-    print(f"查看日志 | bash=/usr/bin/open param1={LOG_PATH} terminal=false")
+    print(f"查看日志 | bash=/usr/bin/open param1={quote(LOG_PATH)} terminal=false")
+
+
+def main():
+    toggle = sys.argv[1:2] == ["--toggle"]
+    with lock(LOCK_PATH, wait=toggle) as acquired:
+        if toggle:
+            toggle_enabled()
+        else:
+            render(acquired)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "--toggle":
-        toggle_enabled()
-    else:
-        main()
+    main()
