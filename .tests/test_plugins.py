@@ -233,7 +233,6 @@ class Local(Isolated):
     def test_verified_refresh(self):
         n = self.n
         n.active_accounts = lambda: [("demo", "db")]
-        n.refresh = Mock()
         n.trigger_refresh = lambda: (True, "")
         n.fetch_marker = Mock(side_effect=[10, 10, 11])
         with patch.object(time, "time", return_value=11), patch.object(time, "sleep") as delay:
@@ -256,10 +255,58 @@ class Local(Isolated):
         bar.write_json(n.STATE_PATH, state)
         n.active_accounts = lambda: [("demo", "db")]
         n.fetch_marker = lambda path: 18
-        self.assertTrue(n.reconcile_pending(state)["pending"])
+        with patch.object(time, "time", return_value=30):
+            self.assertTrue(n.reconcile_pending(state)["pending"])
         n.fetch_marker = lambda path: 42
         self.assertEqual(n.reconcile_pending(state)["last_success"], 42)
         self.assertFalse(bar.read_json(n.STATE_PATH)["pending"])
+
+    def test_refresh_timeout_does_not_claim_success(self):
+        n = self.n
+        state = {"last_request": time.time() - 100, "pending": True}
+        bar.write_json(n.STATE_PATH, state)
+        n.active_accounts = lambda: [("demo", "db")]
+        n.fetch_marker = lambda _: 0
+        latest = n.reconcile_pending(state)
+        self.assertFalse(latest["pending"])
+        self.assertTrue(latest["last_error"])
+        self.assertNotIn("last_success", latest)
+
+    def test_freshrss_subscription_sync_marker(self):
+        n = self.n
+        account = n.ACCOUNTS_DIR / "demo"
+        account.mkdir(parents=True)
+        settings = {"isActive": True, "lastArticleFetchEndTime": datetime(2025, 1, 1)}
+        config = account / "Settings.plist"
+        config.write_bytes(plistlib.dumps(settings))
+        db = account / "DB.sqlite3"
+        old = n.fetch_marker(db)
+        opml = account / "Subscriptions.opml"
+        opml.touch()
+        self.assertEqual(n.fetch_marker(db), old)
+        settings["endpointURL"] = {"relative": "https://example.org"}
+        config.write_bytes(plistlib.dumps(settings))
+        self.assertEqual(n.fetch_marker(db), opml.stat().st_mtime)
+
+    def test_stream_handles_queued_click_and_request(self):
+        n = self.n
+        if not hasattr(n.select, "kqueue"):
+            self.skipTest("requires kqueue")
+        with patch.object(sys, "argv", ["plugin", "--click"]):
+            n.main()
+        self.assertTrue(n.CLICK_PATH.is_file())
+        n.app_running = lambda: True
+        def refresh():
+            if not n.REQUEST_PATH.exists() and n.handle_refresh.call_count == 1:
+                bar.atomic_write(n.REQUEST_PATH, str(time.time()))
+            else:
+                raise StopIteration
+        n.handle_refresh = Mock(side_effect=refresh)
+        with self.assertRaises(StopIteration):
+            n.stream()
+        self.assertEqual(n.handle_refresh.call_count, 2)
+        self.assertFalse(n.CLICK_PATH.exists())
+        self.assertFalse(n.REQUEST_PATH.exists())
 
     def test_betterdisplay_expiry(self):
         b = load("betterdisplay_reinit.py")
