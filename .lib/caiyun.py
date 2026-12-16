@@ -19,6 +19,7 @@ from bar import cache_json, label, plugin_dir, read_json
 BJT = timezone(timedelta(hours=8))
 TIME_FORMAT = "%Y-%m-%d %H:%M"
 RAIN_THRESHOLD = 0.1
+RAIN_TIME_COLOR = "#F5C634"
 LOG_APPARENT_ENABLED = False
 LOG_INTERVAL_MINUTES = 30
 
@@ -335,6 +336,16 @@ def first_rain(hourly, minute_values, now, minute_start):
     return None
 
 
+def rain_time_image(stamp):
+    # SwiftBar 2.1.1 的局部文字不支持 RGB 色值，用透明 SVG 单独排版时间。
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="34" height="18">'
+        '<text x="17" y="13" text-anchor="middle" font-family="Sarasa Mono SC, monospace" '
+        f'font-size="13" fill="{RAIN_TIME_COLOR}">{stamp}</text></svg>'
+    )
+    return base64.b64encode(svg.encode()).decode("ascii")
+
+
 def hourly_lines(hourly, daily, now):
     series = {
         name: {r.get("datetime"): r for r in rows(hourly, name)}
@@ -410,10 +421,16 @@ def render(data, now_ts, argos=False, cached=False):
     start = updated.replace(second=0, microsecond=0)
     rain = first_rain(hourly, values, now, start) if not stale else None
     sky = SKYCON_MAP.get(rt.get("skycon"), "🌡️").replace(" ", "")
-    marker = ("🌧 现在 " if rain <= now else f"🌧 {rain:%H:%M} ") if rain else ""
-    title = marker + sky + f" {temp:.1f}" + ("°C" if argos else "") + (" ·" if stale else "")
+    title = sky + f" {temp:.1f}" + ("°C" if argos else "") + (" ·" if stale else "")
     style = "font='Noto Sans CJK SC' size=9" if argos else "font='Sarasa Mono SC' size=13"
-    lines = [title + " | refresh=true " + ("size=10" if argos else style)]
+    title_style = "size=10" if argos else style
+    if rain:
+        rain_stamp = rain.strftime("%H:%M")
+        if argos:
+            title = f'<span foreground="{RAIN_TIME_COLOR}">{rain_stamp}</span> {title}'
+        else:
+            title_style += f" image={rain_time_image(rain_stamp)}"
+    lines = [title + " | refresh=true " + title_style]
 
     def section(items):
         if items:

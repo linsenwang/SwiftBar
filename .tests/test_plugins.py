@@ -1,5 +1,6 @@
 """Offline regression tests. Every action uses mocks or a temporary home."""
 
+import base64
 import contextlib
 import importlib.util
 import io
@@ -95,12 +96,33 @@ class Weather(Isolated):
         self.assertEqual(caiyun.apparent_temperature(5, 0.65, 0), 5)
         self.assertLess(caiyun.apparent_temperature(5, 0.65, 4), 5)
 
+    def assert_rain_title(self, menu, stamp):
+        header = menu.splitlines()[0]
+        self.assertTrue(header.startswith("☀️晴 5.0 |"))
+        svg = base64.b64decode(header.split(" image=")[1]).decode()
+        self.assertIn(f'fill="#F5C634">{stamp}</text>', svg)
+
     def test_rain_time(self):
         self.data["result"]["minutely"] = {"status": "ok", "precipitation_2h": [0] * 15 + [1] * 105}
         menu = caiyun.render(self.data, self.now.timestamp())
-        self.assertIn("🌧 10:30", menu.splitlines()[0])
+        self.assert_rain_title(menu, "10:30")
+        argos = caiyun.render(self.data, self.now.timestamp(), argos=True)
+        self.assertTrue(argos.startswith('<span foreground="#F5C634">10:30</span> ☀️晴 5.0°C'))
         self.assertIn("image=iVBOR", menu)
         self.assertNotIn("image=", caiyun.render(self.data, self.now.timestamp(), cached=True))
+
+    def test_rain_window(self):
+        for delay, expected in [(0, "10:15"), (1439, "10:14"), (1440, None)]:
+            with self.subTest(delay=delay):
+                when = self.now + timedelta(minutes=delay)
+                self.data["result"]["hourly"]["precipitation"] = [
+                    {"datetime": when.strftime(caiyun.TIME_FORMAT), "value": 1}
+                ]
+                menu = caiyun.render(self.data, self.now.timestamp())
+                if expected:
+                    self.assert_rain_title(menu, expected)
+                else:
+                    self.assertNotIn("image=", menu.splitlines()[0])
 
     def test_fallback_and_switch_location(self):
         bar.write_json(self.root / ".config/swiftbar/caiyun.json", dict(lng=10, lat=20, token="localtest"))
