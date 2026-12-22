@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / ".lib"))
-from caiyun import main
+from caiyun import indoor_summary, main
 
 if __name__ == "__main__":
-    main(argos=False)
+    main(argos=False, indoor=indoor_summary())

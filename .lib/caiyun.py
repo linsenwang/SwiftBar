@@ -7,6 +7,7 @@ import os
 import random
 import re
 import struct
+import subprocess
 import time
 import urllib.parse
 import urllib.request
@@ -310,6 +311,30 @@ def apparent_temperature(temp_c, humidity_frac, wind_speed_ms):
     return 1.04 * t + 0.2 * e - 0.18 * speed - 2.7
 
 
+def indoor_summary():
+    try:
+        result = subprocess.run(
+            ["/usr/bin/ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "rmsh", "python3 -"],
+            input=Path(__file__).with_name("ha_indoor.py").read_bytes(),
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+        pairs = json.loads(result.stdout)
+        if not pairs:
+            return ["🏠 室内暂无有效读数"]
+        count = len(pairs)
+        temp = sum(t for t, h in pairs) / count
+        humidity = sum(h for t, h in pairs) / count / 100
+        apparent = apparent_temperature(temp, humidity, 0)
+        return [
+            f"🏠 室内 {temp:.1f}° 体感 {apparent:.1f}°",
+            f"相对湿度 {humidity:.0%}",
+        ]
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, OverflowError):
+        return ["🏠 室内温湿度获取失败"]
+
+
 def rows(section, name):
     return [row for row in section.get(name) or [] if isinstance(row, dict)]
 
@@ -399,7 +424,7 @@ def daily_lines(daily, today):
         yield f"{icon} {day} {date:%m-%d} {low:.0f}°~{high:.0f}° {desc}"
 
 
-def render(data, now_ts, argos=False, cached=False):
+def render(data, now_ts, argos=False, cached=False, indoor=None):
     """Construct the whole menu before replacing a known-good cache."""
     if data.get("status") != "ok":
         raise ValueError("无天气数据")
@@ -442,15 +467,17 @@ def render(data, now_ts, argos=False, cached=False):
     if not stale and result.get("forecast_keypoint"):
         summary = re.sub(r"呢|最近的|吧|~|哦|您|还是|把", "", str(result["forecast_keypoint"]))
         section([line for line in summary.split("，") if line.strip()])
-    current = f"🌡️ 温度 {temp:.1f}°C"
+    unit = "°" if indoor else "°C"
+    current = f"🌡️ {'室外' if indoor else '温度'} {temp:.1f}{unit}"
     apparent = number(rt.get("apparent_temperature"))
     if apparent is not None:
-        current += f"  体感 {apparent:.1f}°C"
+        current += f" 体感 {apparent:.1f}{unit}"
     details = [current]
     humidity = number(rt.get("humidity"))
     if humidity is not None:
         details.append(f"相对湿度 {humidity:.0%}")
     section(details)
+    section(indoor)
     if not stale:
         skip = max(0, int((now - start).total_seconds() // 60))
         chart = render_rain_chart(values[skip:])
@@ -471,25 +498,29 @@ def render(data, now_ts, argos=False, cached=False):
     return "\n".join(lines)
 
 
-def main(argos=False):
+def main(argos=False, indoor=None):
     try:
         config = configuration(argos)
     except (TypeError, ValueError):
         print("彩云 ? | refresh=true\n---\n请检查 ~/.config/swiftbar/caiyun.json 中的 token、lng 和 lat")
+        for line in indoor or []:
+            print(line + " | refresh=true")
         return
     cache = plugin_dir("cache") / "weather.json"
     location = [str(config["lng"]), str(config["lat"])]
     try:
         data = fetch_weather(config)
-        menu = render(data, time.time(), argos)
+        menu = render(data, time.time(), argos, indoor=indoor)
     except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError):
         saved = read_json(cache)
         try:
             if saved.get("location") != location:
                 raise ValueError
-            menu = render(saved["data"], time.time(), argos, cached=True)
+            menu = render(saved["data"], time.time(), argos, cached=True, indoor=indoor)
         except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError):
             menu = "彩云 ? | refresh=true\n---\n获取天气失败，点击重试 | refresh=true"
+            for line in indoor or []:
+                menu += f"\n{line} | refresh=true"
     else:
         cache_json(cache, {"data": data, "location": location})
         try:

@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / ".lib"))
 import balances
 import bar
 import caiyun
+import ha_indoor
 import kimi
 
 
@@ -95,6 +96,63 @@ class Weather(Isolated):
         self.assertNotIn("---\n---", lines)
         self.assertEqual(caiyun.apparent_temperature(5, 0.65, 0), 5)
         self.assertLess(caiyun.apparent_temperature(5, 0.65, 4), 5)
+
+    def test_indoor_mean_before_apparent(self):
+        with patch.object(subprocess, "run", return_value=Mock(stdout=b"[[18,40],[22,60],[26,80]]")):
+            indoor = caiyun.indoor_summary()
+        menu = caiyun.render(self.data, self.now.timestamp(), cached=True, indoor=indoor)
+        lines = [line.split(" |")[0] for line in menu.splitlines()]
+        start = lines.index("🌡️ 室外 5.0°")
+        self.assertEqual(lines[start + 1:start + 5], [
+            "相对湿度 65%", "---", "🏠 室内 22.0° 体感 23.3°", "相对湿度 60%",
+        ])
+        self.assertIn("缓存于", menu)
+
+    def test_indoor_unavailable(self):
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 5)):
+            indoor = caiyun.indoor_summary()
+        menu = caiyun.render(self.data, self.now.timestamp(), indoor=indoor)
+        self.assertIn("室内温湿度获取失败", menu)
+        self.assertIn("11:00", menu)
+        with patch.object(subprocess, "run", return_value=Mock(stdout=b"[]")):
+            self.assertEqual(caiyun.indoor_summary(), ["🏠 室内暂无有效读数"])
+
+    def test_indoor_device_pairs(self):
+        entities = []
+        db = sqlite3.connect(self.root / "home-assistant_v2.db")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE states_meta(metadata_id INTEGER PRIMARY KEY, entity_id TEXT);
+            CREATE TABLE states(metadata_id INTEGER, state TEXT, last_updated_ts REAL, attributes_id INTEGER);
+            CREATE TABLE state_attributes(attributes_id INTEGER PRIMARY KEY, shared_attrs TEXT);
+            INSERT INTO state_attributes VALUES (1, '{"unit_of_measurement":"°C"}'), (2, '{"unit_of_measurement":"%"}');
+        """)
+        now = time.time()
+        devices = []
+        for device, model, area, temp, humidity in [
+            ("a", "xiaomi.sensor_ht.new3pr", "study", 18, 40),
+            ("b", "xiaomi.sensor_ht.mini", "study", 22, 60),
+            ("c", "zhimi.airp.mp4", "study", 26, 80),
+            ("other", "unrelated.sensor", "study", 28, 70),
+            ("bedroom", "xiaomi.sensor_ht.mini", "bedroom", 25, 65),
+            ("partial", "xiaomi.sensor_ht.new3pr", "study", 30, None),
+        ]:
+            devices.append(dict(id=device, model=model, area_id=area))
+            for unit, (kind, value) in enumerate([("temperature", temp), ("humidity", humidity)], 1):
+                if value is None:
+                    continue
+                name = f"sensor.{device}_{kind}"
+                entities.append(dict(entity_id=name, device_id=device, original_device_class=kind))
+                db.execute("INSERT INTO states_meta VALUES (?, ?)", (len(entities), name))
+                db.execute("INSERT INTO states VALUES (?, ?, ?, ?)", (len(entities), value, now, unit))
+        bar.write_json(self.root / ".storage/core.entity_registry", {"data": {"entities": entities}})
+        bar.write_json(self.root / ".storage/core.device_registry", {"data": {"devices": devices}})
+        db.commit()
+        self.assertEqual(ha_indoor.readings(self.root), [(18, 40), (22, 60), (26, 80)])
+        db.execute("INSERT INTO states VALUES (2, 'unavailable', ?, NULL)", (now + 1,))
+        db.execute("UPDATE states SET last_updated_ts = ? WHERE metadata_id = 3", (now - 86400,))
+        db.commit()
+        self.assertEqual(ha_indoor.readings(self.root), [(26, 80)])
 
     def assert_rain_title(self, menu, stamp):
         header = menu.splitlines()[0]
