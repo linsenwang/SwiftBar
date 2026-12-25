@@ -20,7 +20,8 @@ from bar import cache_json, label, plugin_dir, read_json
 BJT = timezone(timedelta(hours=8))
 TIME_FORMAT = "%Y-%m-%d %H:%M"
 RAIN_THRESHOLD = 0.1
-RAIN_TIME_COLOR = "#F5C634"
+RAIN_TIME_COLOR = "#BD8700"
+RAIN_TIME_ANSI = 136  # SwiftBar 2.1.1 将此索引渲染为 #BD8700。
 LOG_APPARENT_ENABLED = False
 LOG_INTERVAL_MINUTES = 30
 
@@ -386,11 +387,13 @@ def first_rain(hourly, minute_values, now, minute_start):
     return None
 
 
-def rain_time_image(stamp):
+def rain_time_image(stamp, *, icon_only=False):
     # SwiftBar 2.1.1 的局部文字不支持 RGB 色值，用透明 SVG 单独排版时间。
+    # 图标后直接接温度时，右侧多留 5 pt，使图标两侧间距对称。
+    width = 39 if icon_only else 34
     svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="34" height="18">'
-        '<text x="17" y="13" text-anchor="middle" font-family="Sarasa Mono SC, monospace" '
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="18">'
+        '<text x="17" y="14" text-anchor="middle" font-family="Sarasa Mono SC, monospace" '
         f'font-size="13" fill="{RAIN_TIME_COLOR}">{stamp}</text></svg>'
     )
     return base64.b64encode(svg.encode()).decode("ascii")
@@ -571,7 +574,8 @@ def render(data, now_ts, argos=False, cached=False, indoor=None):
         icon, title_style = emoji, "size=10"
     else:
         icon, params = swiftbar_icon(symbol)
-        title_style = f"{SWIFTBAR_STYLE} {params}"
+        # Sarasa Mono SC 在菜单栏中略偏高，仅将标题基线下移 1 pt。
+        title_style = f"{SWIFTBAR_STYLE} valign=-1 {params}"
         if rt.get("skycon") == "CLOUDY":
             desc = ""
     title = f"{icon}{desc} {temp:.1f}" + ("°C" if argos else "") + (" ·" if stale else "")
@@ -580,11 +584,11 @@ def render(data, now_ts, argos=False, cached=False, indoor=None):
         if argos:
             title = f'<span foreground="{RAIN_TIME_COLOR}">{rain_stamp}</span> {title}'
         elif symbol in PARTLY_CLOUDY:
-            # sfimage 与降雨时间的 image 共用图位，改用系统黄色文字。
-            title = f"\x1b[33m{rain_stamp}\x1b[0m {title}"
+            # sfimage 与降雨时间的 image 共用图位，改用 ANSI 文字。
+            title = f"\x1b[38;5;{RAIN_TIME_ANSI}m{rain_stamp}\x1b[0m {title}"
             title_style += " ansi=true symbolize=false"
         else:
-            title_style += f" image={rain_time_image(rain_stamp)}"
+            title_style += f" image={rain_time_image(rain_stamp, icon_only=not desc)}"
     lines = [title + " | refresh=true " + title_style]
 
     def section(items):

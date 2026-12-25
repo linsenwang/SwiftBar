@@ -281,6 +281,15 @@ class Weather(Isolated):
                 self.assertTrue(header.startswith(f"{expected} 5.0 · |"))
                 self.assertIn("symbolize=true", header)
 
+    def test_weather_alignment_only_on_swiftbar_title(self):
+        for sky in ("CLOUDY", "PARTLY_CLOUDY_DAY"):
+            with self.subTest(sky=sky):
+                self.data["result"]["realtime"]["skycon"] = sky
+                header, body = caiyun.render(self.data, self.now.timestamp()).split("\n", 1)
+                self.assertIn(" valign=-1 ", header)
+                self.assertNotIn("valign=", body)
+                self.assertNotIn("valign=", caiyun.render(self.data, self.now.timestamp(), argos=True))
+
     def test_partly_cloudy_palette(self):
         for theme, cloud, sun, moon in [
             ("Light", "#96A5B2", "#F5A000", "#8871DB"),
@@ -300,7 +309,8 @@ class Weather(Isolated):
         self.data["result"]["realtime"]["skycon"] = "PARTLY_CLOUDY_DAY"
         self.data["result"]["minutely"] = {"status": "ok", "precipitation_2h": [0] * 15 + [1] * 105}
         header = caiyun.render(self.data, self.now.timestamp()).splitlines()[0]
-        self.assertTrue(header.startswith("\x1b[33m10:30\x1b[0m 多云 5.0 |"))
+        self.assertTrue(header.startswith("\x1b[38;5;136m10:30\x1b[0m 多云 5.0 |"))
+        self.assertIn(" valign=-1 ", header)
         self.assertIn("sfimage=cloud.sun.fill", header)
         self.assertIn("ansi=true", header)
         self.assertNotIn(" image=", header)
@@ -344,14 +354,25 @@ class Weather(Isolated):
         self.assertTrue(header.startswith(":sun.max.fill:晴 5.0 |"))
         self.assertIn("sfcolor=#D97706,#FFD60A", header)
         svg = base64.b64decode(header.split(" image=")[1]).decode()
-        self.assertIn(f'fill="#F5C634">{stamp}</text>', svg)
+        self.assertIn('y="14" text-anchor="middle"', svg)
+        self.assertIn(f'fill="#BD8700">{stamp}</text>', svg)
+
+    def test_cloudy_rain_time_spacing(self):
+        self.data["result"]["realtime"]["skycon"] = "CLOUDY"
+        self.data["result"]["minutely"] = {"status": "ok", "precipitation_2h": [1] * 120}
+        header = caiyun.render(self.data, self.now.timestamp()).splitlines()[0]
+        svg = base64.b64decode(header.split(" image=")[1]).decode()
+        self.assertIn('width="39" height="18"', svg)
+        self.assertIn('x="17" y="14"', svg)
+        self.assertIn('font-size="13"', svg)
+        self.assertIn("size=13 ", header)
 
     def test_rain_time(self):
         self.data["result"]["minutely"] = {"status": "ok", "precipitation_2h": [0] * 15 + [1] * 105}
         menu = caiyun.render(self.data, self.now.timestamp())
         self.assert_rain_title(menu, "10:30")
         argos = caiyun.render(self.data, self.now.timestamp(), argos=True)
-        self.assertTrue(argos.startswith('<span foreground="#F5C634">10:30</span> ☀️晴 5.0°C'))
+        self.assertTrue(argos.startswith('<span foreground="#BD8700">10:30</span> ☀️晴 5.0°C'))
         self.assertNotIn("sfcolor=", argos)
         self.assertIn("image=iVBOR", menu)
         self.assertNotIn("image=", caiyun.render(self.data, self.now.timestamp(), cached=True))
