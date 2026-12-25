@@ -271,7 +271,7 @@ class Weather(Isolated):
     def test_weather_title_symbols(self):
         for sky, expected in [
             ("CLOUDY", ":cloud.fill:"),
-            ("LIGHT_RAIN", ":cloud.drizzle.fill:小雨"),
+            ("LIGHT_RAIN", ":cloud.drizzle.fill:"),
             (None, ":thermometer.medium:"),
         ]:
             with self.subTest(sky=sky):
@@ -299,7 +299,7 @@ class Weather(Isolated):
                 with self.subTest(theme=theme, period=period), patch.dict(os.environ, OS_APPEARANCE=theme):
                     self.data["result"]["realtime"]["skycon"] = "PARTLY_CLOUDY_" + period
                     header = caiyun.render(self.data, self.now.timestamp(), cached=True).splitlines()[0]
-                    self.assertTrue(header.startswith("多云 5.0 · |"))
+                    self.assertTrue(header.startswith("5.0 · |"))
                     self.assertIn(f"sfimage={symbol} ", header)
                     config = json.loads(base64.b64decode(header.split("sfconfig=")[1].split()[0]))
                     self.assertEqual(config["renderingMode"], "Palette")
@@ -309,11 +309,40 @@ class Weather(Isolated):
         self.data["result"]["realtime"]["skycon"] = "PARTLY_CLOUDY_DAY"
         self.data["result"]["minutely"] = {"status": "ok", "precipitation_2h": [0] * 15 + [1] * 105}
         header = caiyun.render(self.data, self.now.timestamp()).splitlines()[0]
-        self.assertTrue(header.startswith("\x1b[38;5;136m10:30\x1b[0m 多云 5.0 |"))
+        self.assertTrue(header.startswith("\x1b[38;5;178m10:30\x1b[0m 5.0 |"))
         self.assertIn(" valign=-1 ", header)
         self.assertIn("sfimage=cloud.sun.fill", header)
         self.assertIn("ansi=true", header)
         self.assertNotIn(" image=", header)
+
+    def test_hourly_icon_uses_local_sunset(self):
+        result = self.data["result"]
+        result["daily"] = {"astro": [
+            {"date": "2026-12-16", "sunrise": {"time": "06:48"}, "sunset": {"time": "17:26"}},
+        ]}
+        result["hourly"] = {
+            "temperature": [{"datetime": "2026-12-16 17:00", "value": 16.3}],
+            "skycon": [{"datetime": "2026-12-16 17:00", "value": "PARTLY_CLOUDY_NIGHT"}],
+        }
+        result["realtime"]["skycon"] = "CLEAR_NIGHT"
+        for hour, minute, expected in [(16, 50, "sun"), (17, 25, "sun"), (17, 26, "moon"), (17, 30, "moon")]:
+            with self.subTest(hour=hour, minute=minute):
+                now = self.now.replace(hour=hour, minute=minute)
+                self.data["server_time"] = now.timestamp()
+                header, body = caiyun.render(self.data, now.timestamp()).split("\n", 1)
+                self.assertIn(f"sfimage=cloud.{expected}.fill", body)
+                self.assertIn(":sun.max.fill:" if expected == "sun" else ":moon.fill:", header)
+                self.assertEqual("日落 17:26" in body, (hour, minute) <= (17, 26))
+
+    def test_sunrise_boundary_and_missing_data(self):
+        times = caiyun.sun_times({"astro": [
+            {"date": "2026-12-16", "sunrise": {"time": "06:48"}, "sunset": {"time": "17:26"}},
+        ]})
+        sunrise = self.now.replace(hour=6, minute=48, tzinfo=None)
+        self.assertEqual(caiyun.daylight_sky("CLEAR_DAY", sunrise - timedelta(minutes=1), times), "CLEAR_NIGHT")
+        self.assertEqual(caiyun.daylight_sky("CLEAR_NIGHT", sunrise, times), "CLEAR_DAY")
+        self.assertEqual(caiyun.daylight_sky("CLEAR_NIGHT", sunrise, {}), "CLEAR_NIGHT")
+        self.assertEqual(caiyun.daylight_sky("LIGHT_RAIN", sunrise, times), "LIGHT_RAIN")
 
     def test_forecast_symbols(self):
         result = self.data["result"]
@@ -343,19 +372,20 @@ class Weather(Isolated):
             with self.subTest(sky=sky):
                 self.data["result"]["realtime"]["skycon"] = sky
                 header = caiyun.render(self.data, self.now.timestamp()).splitlines()[0]
+                self.assertNotRegex(header.split(" |")[0], r"[一-龥]")
                 if sky in ("PARTLY_CLOUDY_DAY", "PARTLY_CLOUDY_NIGHT"):
                     self.assertIn(" sfconfig=", header)
                 else:
-                    self.assertRegex(header, r" sfcolor=#[0-9A-F]{6},#[0-9A-F]{6}$")
+                    self.assertRegex(header, r" sfcolor=#[0-9A-F]{6},#[0-9A-F]{6}( |$)")
                 self.assertNotIn(" color=", header)
 
     def assert_rain_title(self, menu, stamp):
         header = menu.splitlines()[0]
-        self.assertTrue(header.startswith(":sun.max.fill:晴 5.0 |"))
+        self.assertTrue(header.startswith(":sun.max.fill: 5.0 |"))
         self.assertIn("sfcolor=#D97706,#FFD60A", header)
         svg = base64.b64decode(header.split(" image=")[1]).decode()
         self.assertIn('y="14" text-anchor="middle"', svg)
-        self.assertIn(f'fill="#BD8700">{stamp}</text>', svg)
+        self.assertIn(f'fill="#EBAF00">{stamp}</text>', svg)
 
     def test_cloudy_rain_time_spacing(self):
         self.data["result"]["realtime"]["skycon"] = "CLOUDY"
@@ -372,10 +402,50 @@ class Weather(Isolated):
         menu = caiyun.render(self.data, self.now.timestamp())
         self.assert_rain_title(menu, "10:30")
         argos = caiyun.render(self.data, self.now.timestamp(), argos=True)
-        self.assertTrue(argos.startswith('<span foreground="#BD8700">10:30</span> ☀️晴 5.0°C'))
+        self.assertTrue(argos.startswith('<span foreground="#EBAF00">10:30</span> ☀️晴 5.0°C'))
         self.assertNotIn("sfcolor=", argos)
         self.assertIn("image=iVBOR", menu)
         self.assertNotIn("image=", caiyun.render(self.data, self.now.timestamp(), cached=True))
+
+    def test_realtime_rain_radar_intensity(self):
+        rt = self.data["result"]["realtime"]
+        rt["skycon"] = "RAIN"
+        local = {"status": "ok", "datasource": "radar"}
+        rt["precipitation"] = {"local": local}
+        for intensity, expected in [
+            (None, "RAIN"), (0.031, "LIGHT_RAIN"), (0.0625, "LIGHT_RAIN"),
+            (0.25, "MODERATE_RAIN"), (0.35, "HEAVY_RAIN"), (0.48, "STORM_RAIN"),
+        ]:
+            with self.subTest(intensity=intensity):
+                local["intensity"] = intensity
+                self.assertEqual(caiyun.realtime_sky(rt), expected)
+                header = caiyun.render(self.data, self.now.timestamp()).splitlines()[0]
+                self.assertTrue(header.startswith(f":{caiyun.SKYCON_MAP[expected][1]}: 5.0 |"))
+                self.assertIn(" image=", header)
+        rt["skycon"] = "LIGHT_RAIN"
+        self.assertEqual(caiyun.realtime_sky(rt), "LIGHT_RAIN")
+        rt["skycon"] = "RAIN"
+        local["status"] = "failed"
+        self.assertEqual(caiyun.realtime_sky(rt), "RAIN")
+
+    def test_realtime_rain_takes_priority_unless_stale(self):
+        self.data["result"]["minutely"] = {"status": "ok", "precipitation_2h": [0] * 15 + [1] * 105}
+        for sky in ("RAIN", "LIGHT_RAIN", "MODERATE_RAIN", "HEAVY_RAIN", "STORM_RAIN"):
+            with self.subTest(sky=sky):
+                self.data["result"]["realtime"]["skycon"] = sky
+                header = caiyun.render(self.data, self.now.timestamp()).splitlines()[0]
+                svg = base64.b64decode(header.split(" image=")[1]).decode()
+                self.assertIn(">10:15</text>", svg)
+                for age, cached in [(0, True), (1801, False)]:
+                    stale = caiyun.render(self.data, self.now.timestamp() + age, cached=cached)
+                    self.assertNotIn(" image=", stale.splitlines()[0])
+
+    def test_minute_rain_matches_chart_threshold(self):
+        values = [0] * 7 + [0.0442, 0.0684, 0.0826] + [0] * 110
+        self.data["result"]["minutely"] = {"status": "ok", "precipitation_2h": values}
+        self.assert_rain_title(caiyun.render(self.data, self.now.timestamp()), "10:23")
+        values[8:10] = [0.049, 0]
+        self.assertNotIn(" image=", caiyun.render(self.data, self.now.timestamp()))
 
     def test_rain_window(self):
         for delay, expected in [(0, "10:15"), (1439, "10:14"), (1440, None)]:

@@ -20,8 +20,9 @@ from bar import cache_json, label, plugin_dir, read_json
 BJT = timezone(timedelta(hours=8))
 TIME_FORMAT = "%Y-%m-%d %H:%M"
 RAIN_THRESHOLD = 0.1
-RAIN_TIME_COLOR = "#BD8700"
-RAIN_TIME_ANSI = 136  # SwiftBar 2.1.1 将此索引渲染为 #BD8700。
+MINUTE_RAIN_THRESHOLD = 0.05
+RAIN_TIME_COLOR = "#EBAF00"
+RAIN_TIME_ANSI = 178  # 多云时用 ANSI 调色板中相近的金黄色。
 LOG_APPARENT_ENABLED = False
 LOG_INTERVAL_MINUTES = 30
 
@@ -94,12 +95,12 @@ def _encode_png(rgba_pixels, width, height, ppi=72):
 
 def _rain_color(val):
     """根据降雨强度返回 (r, g, b, a)，暖色调：黄→橙→红，参考彩云官方配色"""
-    if val < 0.05:
+    if val < MINUTE_RAIN_THRESHOLD:
         # 接近无雨：浅黄绿，低透明度
         return (200, 230, 170, 140)
     elif val < 0.5:
         # 小雨：浅黄绿 → 黄色 → 浅橙
-        t = (val - 0.05) / 0.45
+        t = (val - MINUTE_RAIN_THRESHOLD) / (0.5 - MINUTE_RAIN_THRESHOLD)
         r = int(200 + (255 - 200) * t)
         g = int(230 + (190 - 230) * t)
         b = int(170 + (70 - 170) * t)
@@ -131,7 +132,7 @@ def _rain_color(val):
 
 
 def render_rain_chart(precip_2h):
-    if not precip_2h or len(precip_2h) < 60 or max(precip_2h) < 0.05:
+    if not precip_2h or len(precip_2h) < 60 or max(precip_2h) < MINUTE_RAIN_THRESHOLD:
         return None
     # 原始数据最多 120 个分钟级数据点，线性插值到 240 个点
     CHART_POINTS = 240
@@ -194,20 +195,26 @@ def precip_level(val):
         return "⛈️", "STORM_RAIN"
 
 
-def sunset_in_hour(daily_astro, h_dt, now):
-    """若日落发生在 h_dt 这一小时内且尚未过去，返回 'HH:MM'，否则返回 None"""
-    date_str = h_dt.strftime("%Y-%m-%d")
-    for a in daily_astro or []:
-        if a.get("date") != date_str:
-            continue
-        try:
-            ss = datetime.strptime(f"{date_str} {a.get('sunset', {}).get('time', '')}", "%Y-%m-%d %H:%M")
-        except (TypeError, ValueError):
-            return None
-        if h_dt <= ss < h_dt + timedelta(hours=1) and ss >= now:
-            return ss.strftime("%H:%M")
-        return None
-    return None
+def sun_times(daily):
+    times = {}
+    for row in rows(daily, "astro"):
+        date = row.get("date")
+        sunrise = forecast_time(f"{date} {(row.get('sunrise') or {}).get('time')}")
+        sunset = forecast_time(f"{date} {(row.get('sunset') or {}).get('time')}")
+        if sunrise or sunset:
+            times[(sunrise or sunset).date()] = (sunrise, sunset)
+    return times
+
+
+def daylight_sky(sky, when, times):
+    """按当地时刻修正晴天和多云的昼夜图标，缺少日出日落数据时沿用原值。"""
+    if sky not in ("CLEAR_DAY", "CLEAR_NIGHT", "PARTLY_CLOUDY_DAY", "PARTLY_CLOUDY_NIGHT"):
+        return sky
+    sunrise, sunset = times.get(when.date(), (None, None))
+    if not sunrise or not sunset or sunrise >= sunset:
+        return sky
+    period = "DAY" if sunrise <= when < sunset else "NIGHT"
+    return sky.rsplit("_", 1)[0] + "_" + period
 
 
 def log_apparent_data(data, config):
@@ -372,12 +379,37 @@ def forecast_time(raw):
         return None
 
 
-def first_rain(hourly, minute_values, now, minute_start):
+def is_rain(sky):
+    return sky == "RAIN" or (sky in SKYCON_MAP and sky.endswith("_RAIN"))
+
+
+def realtime_sky(rt):
+    sky = rt.get("skycon")
+    if sky != "RAIN":
+        return sky
+    # 彩云 v2.2 默认返回雷达降水强度，不能套用逐小时降水量的分级。
+    # https://docs.caiyunapp.com/weather-api/v2/v2.2/tables/precip.html
+    local = (rt.get("precipitation") or {}).get("local") or {}
+    intensity = number(local.get("intensity"))
+    if local.get("status") != "ok" or intensity is None or intensity < 0.031:
+        return sky
+    if intensity < 0.25:
+        return "LIGHT_RAIN"
+    if intensity < 0.35:
+        return "MODERATE_RAIN"
+    if intensity < 0.48:
+        return "HEAVY_RAIN"
+    return "STORM_RAIN"
+
+
+def first_rain(hourly, minute_values, now, minute_start, sky=None):
+    if is_rain(sky):
+        return now
     # A minute forecast is more specific than the overlapping whole-hour value.
     end = now + timedelta(hours=24)
     for i, val in enumerate(minute_values[:120]):
         when = minute_start + timedelta(minutes=i)
-        if now.replace(second=0, microsecond=0) <= when < end and val >= RAIN_THRESHOLD:
+        if now.replace(second=0, microsecond=0) <= when < end and val >= MINUTE_RAIN_THRESHOLD:
             return when
     current = now.replace(minute=0, second=0, microsecond=0)
     for row in rows(hourly, "precipitation"):
@@ -387,12 +419,11 @@ def first_rain(hourly, minute_values, now, minute_start):
     return None
 
 
-def rain_time_image(stamp, *, icon_only=False):
+def rain_time_image(stamp):
     # SwiftBar 2.1.1 的局部文字不支持 RGB 色值，用透明 SVG 单独排版时间。
     # 图标后直接接温度时，右侧多留 5 pt，使图标两侧间距对称。
-    width = 39 if icon_only else 34
     svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="18">'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="39" height="18">'
         '<text x="17" y="14" text-anchor="middle" font-family="Sarasa Mono SC, monospace" '
         f'font-size="13" fill="{RAIN_TIME_COLOR}">{stamp}</text></svg>'
     )
@@ -439,7 +470,7 @@ def indoor_lines(indoor, argos):
     ]
 
 
-def hourly_sections(hourly, daily, now, argos):
+def hourly_sections(hourly, times, now, argos):
     preview, by_date = [], {}
     preview_count = 0
     series = {
@@ -462,6 +493,7 @@ def hourly_sections(hourly, daily, now, argos):
             target = by_date.setdefault(when.date(), [])
         rain = number(series["precipitation"].get(raw, {}).get("value"), 0)
         sky = series["skycon"].get(raw, {}).get("value")
+        sky = daylight_sky(sky, now if when == start else when, times)
         if sky == "RAIN" and rain >= RAIN_THRESHOLD:
             sky = precip_level(rain)[1]
         emoji, symbol, desc = SKYCON_MAP.get(sky, UNKNOWN_SKY)
@@ -477,9 +509,9 @@ def hourly_sections(hourly, daily, now, argos):
         if rain >= RAIN_THRESHOLD:
             parts.append(f"{rain:.1f}mm")
         target.append(menu_line(" ".join(parts), argos, emoji, symbol))
-        sunset = sunset_in_hour(rows(daily, "astro"), when, now)
-        if sunset:
-            target.append(menu_line("日落 " + sunset, argos, "🌇", "sunset.fill"))
+        _, sunset = times.get(when.date(), (None, None))
+        if sunset and when <= sunset < when + timedelta(hours=1) and sunset >= now:
+            target.append(menu_line(f"日落 {sunset:%H:%M}", argos, "🌇", "sunset.fill"))
     return preview, by_date
 
 
@@ -499,7 +531,7 @@ def partial_day_sky(hourly, date):
         condition = row.get("value")
         if not when or when.date() != date or condition not in SKYCON_MAP:
             continue
-        if condition == "RAIN" or condition.endswith("_RAIN"):
+        if is_rain(condition):
             return "RAIN"
         if condition.endswith("_SNOW"):
             snow_hours.add(when)
@@ -568,17 +600,19 @@ def render(data, now_ts, argos=False, cached=False, indoor=None):
         [number(v, 0) for v in minute.get("precipitation_2h") or []] if minute.get("status") == "ok" else []
     )
     start = updated.replace(second=0, microsecond=0)
-    rain = first_rain(hourly, values, now, start) if not stale else None
-    emoji, symbol, desc = SKYCON_MAP.get(rt.get("skycon"), UNKNOWN_SKY)
+    times = sun_times(daily)
+    sky = daylight_sky(realtime_sky(rt), updated if stale else now, times)
+    rain = first_rain(hourly, values, now, start, sky) if not stale else None
+    emoji, symbol, desc = SKYCON_MAP.get(sky, UNKNOWN_SKY)
     if argos:
-        icon, title_style = emoji, "size=10"
+        title, title_style = f"{emoji}{desc} {temp:.1f}°C", "size=10"
     else:
         icon, params = swiftbar_icon(symbol)
+        title = f"{icon} {temp:.1f}".lstrip()
         # Sarasa Mono SC 在菜单栏中略偏高，仅将标题基线下移 1 pt。
         title_style = f"{SWIFTBAR_STYLE} valign=-1 {params}"
-        if rt.get("skycon") == "CLOUDY":
-            desc = ""
-    title = f"{icon}{desc} {temp:.1f}" + ("°C" if argos else "") + (" ·" if stale else "")
+    if stale:
+        title += " ·"
     if rain:
         rain_stamp = rain.strftime("%H:%M")
         if argos:
@@ -588,7 +622,7 @@ def render(data, now_ts, argos=False, cached=False, indoor=None):
             title = f"\x1b[38;5;{RAIN_TIME_ANSI}m{rain_stamp}\x1b[0m {title}"
             title_style += " ansi=true symbolize=false"
         else:
-            title_style += f" image={rain_time_image(rain_stamp, icon_only=not desc)}"
+            title_style += f" image={rain_time_image(rain_stamp)}"
     lines = [title + " | refresh=true " + title_style]
 
     def section(items):
@@ -618,7 +652,7 @@ def render(data, now_ts, argos=False, cached=False, indoor=None):
         chart = render_rain_chart(values[skip:])
         if chart:
             lines.extend(["---", f" | image={chart} refresh=true"])
-    preview, hours_by_date = hourly_sections(hourly, daily, now, argos)
+    preview, hours_by_date = hourly_sections(hourly, times, now, argos)
     section(preview)
     section(list(daily_lines(daily, now.date(), argos, hours_by_date, hourly)))
     lines.extend(["---", "刷新 | refresh=true", "彩云天气 | href=https://www.caiyunapp.com/h5/"])
