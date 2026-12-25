@@ -300,7 +300,10 @@ def configuration(argos=False):
 def fetch_weather(config):
     token = urllib.parse.quote(str(config["token"]), safe="")
     coords = f"{config['lng']},{config['lat']}"
-    url = f"https://api.caiyunapp.com/v2/{token}/{coords}/weather.jsonp?hourlysteps=120&random={random.random()}"
+    url = (
+        f"https://api.caiyunapp.com/v2/{token}/{coords}/weather.jsonp"
+        f"?hourlysteps=120&dailysteps=15&random={random.random()}"
+    )
     req = urllib.request.Request(
         url,
         headers={
@@ -530,7 +533,7 @@ def daily_lines(daily, today, argos, hours_by_date, hourly):
     # 120 小时可能跨六个日期，末日未必有整日预报。
     for i, date in enumerate(sorted(summaries.keys() | hours_by_date.keys())):
         if i == 7:
-            yield menu_line("天级预报", argos)
+            yield menu_line("更多", argos)
         prefix = "--" if i >= 7 else ""
         summary = summaries.get(date)
         if not summary:

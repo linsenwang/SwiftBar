@@ -129,6 +129,31 @@ class Weather(Isolated):
                 self.assertEqual(len(children), 28)
                 self.assertNotIn("12-", "".join(children))
 
+    def test_more_daily_forecasts(self):
+        with patch("urllib.request.urlopen") as http:
+            http.return_value.__enter__.return_value.read.return_value = b'{"status":"ok"}'
+            caiyun.fetch_weather(dict(token="localtest", lng=10, lat=20))
+            request = http.call_args.args[0]
+            self.assertIn("hourlysteps=120", request.full_url)
+            self.assertIn("dailysteps=15", request.full_url)
+
+        for count in (7, 8, 15):
+            with self.subTest(count=count):
+                self.data["result"]["daily"] = {"temperature": [
+                    {"date": (self.now.date() + timedelta(days=i)).isoformat(), "min": 2, "max": 7}
+                    for i in range(count)
+                ]}
+                menu = caiyun.render(self.data, self.now.timestamp())
+                days = menu.split("\n---\n")[-2].splitlines()
+                self.assertEqual(len(days), count + int(count > 7))
+                self.assertTrue(all(not line.startswith("--") for line in days[:7]))
+                if count == 7:
+                    self.assertNotIn("更多", menu)
+                else:
+                    self.assertEqual(days[7].split(" |")[0], "更多")
+                    self.assertIn("12-23 2°~7°", days[8])
+                    self.assertTrue(all(line.startswith("-- ") for line in days[8:]))
+
     def test_partial_day_icon_uses_nearest_hour_to_noon(self):
         hourly = self.data["result"]["hourly"]
         hourly["temperature"] = [
