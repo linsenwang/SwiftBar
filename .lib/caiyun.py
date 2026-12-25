@@ -8,6 +8,8 @@ import random
 import re
 import struct
 import subprocess
+import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -20,7 +22,8 @@ from bar import cache_json, label, plugin_dir, read_json
 BJT = timezone(timedelta(hours=8))
 TIME_FORMAT = "%Y-%m-%d %H:%M"
 RAIN_THRESHOLD = 0.1
-MINUTE_RAIN_THRESHOLD = 0.05
+RADAR_RAIN_THRESHOLD = 0.05
+MINUTE_RAIN_MM = 0.08  # metric:v2 的分钟降水速率，单位 mm/h。
 RAIN_TIME_COLOR = "#EBAF00"
 RAIN_TIME_ANSI = 178  # 多云时用 ANSI 调色板中相近的金黄色。
 LOG_APPARENT_ENABLED = False
@@ -45,7 +48,7 @@ SKYCON_MAP = {
     "WIND": ("💨", "wind", "大风"),
     "FOG": ("🌫️", "cloud.fog.fill", "雾"),
     "HAZE": ("😷", "sun.haze.fill", "霾"),
-    "RAIN": ("🌧️", "cloud.rain.fill", "雨"),
+    "RAIN": ("🌧️", "cloud.drizzle.fill", "雨"),
 }
 
 # SwiftBar 的 sfcolor 依次指定浅色、深色外观下的图标颜色。
@@ -95,12 +98,12 @@ def _encode_png(rgba_pixels, width, height, ppi=72):
 
 def _rain_color(val):
     """根据降雨强度返回 (r, g, b, a)，暖色调：黄→橙→红，参考彩云官方配色"""
-    if val < MINUTE_RAIN_THRESHOLD:
+    if val < 0.05:
         # 接近无雨：浅黄绿，低透明度
         return (200, 230, 170, 140)
     elif val < 0.5:
         # 小雨：浅黄绿 → 黄色 → 浅橙
-        t = (val - MINUTE_RAIN_THRESHOLD) / (0.5 - MINUTE_RAIN_THRESHOLD)
+        t = (val - 0.05) / 0.45
         r = int(200 + (255 - 200) * t)
         g = int(230 + (190 - 230) * t)
         b = int(170 + (70 - 170) * t)
@@ -131,9 +134,53 @@ def _rain_color(val):
         return (160, 20, 20, 230)
 
 
-def render_rain_chart(precip_2h):
-    if not precip_2h or len(precip_2h) < 60 or max(precip_2h) < MINUTE_RAIN_THRESHOLD:
+def native_rain_chart(values, start):
+    """仅在有雨时调用 Swift Charts，编译产物留在本机插件缓存。"""
+    source = Path(__file__).with_name("rain_chart.swift")
+    cache = plugin_dir("cache")
+    binary = cache / "rain_chart"
+    if not binary.is_file() or binary.stat().st_mtime_ns < source.stat().st_mtime_ns:
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            target = Path(tmp) / "rain_chart"
+            subprocess.run(
+                ["/usr/bin/swiftc", "-parse-as-library", str(source), "-o", str(target)],
+                capture_output=True, check=True, timeout=15,
+            )
+            target.replace(binary)
+
+    # 两条刻度位于纵轴的 1/4 和 3/4，保证一位小数能准确标注。
+    ceiling = max(1, math.ceil(max(values) / 0.4)) * 0.4
+    levels = [v for v in (0, 0.05, 0.5, 2.5, 8, 15.9) if v < ceiling] + [ceiling]
+    payload = {
+        "values": values,
+        "startMinute": start.hour * 60 + start.minute,
+        "ceiling": ceiling,
+        "stops": [
+            {"location": v / ceiling, "rgb": _rain_color(max(0.05, v))[:3]} for v in levels
+        ],
+    }
+    result = subprocess.run(
+        [str(binary)], input=json.dumps(payload).encode(), capture_output=True, check=True, timeout=4,
+    )
+    images = result.stdout.decode("ascii").strip()
+    if not re.fullmatch(r"iVBOR[A-Za-z0-9+/=]+,iVBOR[A-Za-z0-9+/=]+", images):
+        raise ValueError("无效的降雨图")
+    # SwiftBar 2.1.1 的下拉菜单在浅色外观下取第二张图，深色取第一张。
+    if os.getenv("SWIFTBAR_VERSION") == "2.1.1":
+        light, dark = images.split(",")
+        return f"{dark},{light}"
+    return images
+
+
+def render_rain_chart(precip_2h, *, threshold=RADAR_RAIN_THRESHOLD, native_start=None):
+    if not precip_2h or len(precip_2h) < 60 or max(precip_2h) < threshold:
         return None
+    if native_start is not None and sys.platform == "darwin":
+        try:
+            return native_rain_chart([max(0, v) for v in precip_2h[:120]], native_start)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass  # 编译器或 Swift Charts 不可用时，回退到与 Argos 共用的 PNG。
     # 原始数据最多 120 个分钟级数据点，线性插值到 240 个点
     CHART_POINTS = 240
     CHART_HEIGHT = 60
@@ -182,17 +229,20 @@ def render_rain_chart(precip_2h):
     return base64.b64encode(png_data).decode()
 
 
-def precip_level(val):
-    if val < 0.1:
-        return "", ""
-    elif val <= 2.5:
-        return "💧", "LIGHT_RAIN"
-    elif val <= 8.0:
-        return "💦", "MODERATE_RAIN"
-    elif val <= 15.9:
-        return "🌧️", "HEAVY_RAIN"
-    else:
-        return "⛈️", "STORM_RAIN"
+def forecast_sky(sky, amount, *, daily=False):
+    """彩云默认公制预报用 mm/h 分级，日预报取平均值的两倍。"""
+    if sky != "RAIN" or amount is None:
+        return sky
+    rate = amount * 2 if daily else amount
+    if rate < 0.0606:
+        return sky
+    if rate < 0.8989:
+        return "LIGHT_RAIN"
+    if rate < 2.87:
+        return "MODERATE_RAIN"
+    if rate < 12.8638:
+        return "HEAVY_RAIN"
+    return "STORM_RAIN"
 
 
 def sun_times(daily):
@@ -310,7 +360,7 @@ def fetch_weather(config):
     coords = f"{config['lng']},{config['lat']}"
     url = (
         f"https://api.caiyunapp.com/v2/{token}/{coords}/weather.jsonp"
-        f"?hourlysteps=120&dailysteps=15&random={random.random()}"
+        f"?unit=metric:v2&hourlysteps=120&dailysteps=15&random={random.random()}"
     )
     req = urllib.request.Request(
         url,
@@ -383,33 +433,36 @@ def is_rain(sky):
     return sky == "RAIN" or (sky in SKYCON_MAP and sky.endswith("_RAIN"))
 
 
-def realtime_sky(rt):
+def realtime_sky(rt, *, metric_v2=False):
     sky = rt.get("skycon")
     if sky != "RAIN":
         return sky
-    # 彩云 v2.2 默认返回雷达降水强度，不能套用逐小时降水量的分级。
+    # 实况与分钟预报使用同一强度分级。旧缓存的 metric 数据仍是雷达强度。
     # https://docs.caiyunapp.com/weather-api/v2/v2.2/tables/precip.html
     local = (rt.get("precipitation") or {}).get("local") or {}
     intensity = number(local.get("intensity"))
-    if local.get("status") != "ok" or intensity is None or intensity < 0.031:
+    minimum, moderate, heavy, storm = (
+        (MINUTE_RAIN_MM, 3.44, 11.33, 51.30) if metric_v2 else (0.031, 0.25, 0.35, 0.48)
+    )
+    if local.get("status") != "ok" or intensity is None or intensity < minimum:
         return sky
-    if intensity < 0.25:
+    if intensity < moderate:
         return "LIGHT_RAIN"
-    if intensity < 0.35:
+    if intensity < heavy:
         return "MODERATE_RAIN"
-    if intensity < 0.48:
+    if intensity < storm:
         return "HEAVY_RAIN"
     return "STORM_RAIN"
 
 
-def first_rain(hourly, minute_values, now, minute_start, sky=None):
+def first_rain(hourly, minute_values, now, minute_start, sky=None, *, threshold=RADAR_RAIN_THRESHOLD):
     if is_rain(sky):
         return now
     # A minute forecast is more specific than the overlapping whole-hour value.
     end = now + timedelta(hours=24)
     for i, val in enumerate(minute_values[:120]):
         when = minute_start + timedelta(minutes=i)
-        if now.replace(second=0, microsecond=0) <= when < end and val >= MINUTE_RAIN_THRESHOLD:
+        if now.replace(second=0, microsecond=0) <= when < end and val >= threshold:
             return when
     current = now.replace(minute=0, second=0, microsecond=0)
     for row in rows(hourly, "precipitation"):
@@ -494,8 +547,7 @@ def hourly_sections(hourly, times, now, argos):
         rain = number(series["precipitation"].get(raw, {}).get("value"), 0)
         sky = series["skycon"].get(raw, {}).get("value")
         sky = daylight_sky(sky, now if when == start else when, times)
-        if sky == "RAIN" and rain >= RAIN_THRESHOLD:
-            sky = precip_level(rain)[1]
+        sky = forecast_sky(sky, rain)
         emoji, symbol, desc = SKYCON_MAP.get(sky, UNKNOWN_SKY)
         parts = [stamp, f"{value:.1f}°"]
         if rain < RAIN_THRESHOLD and when < start + timedelta(days=1):
@@ -525,6 +577,7 @@ def partial_day_sky(hourly, date):
     """缺少整日预报时优先提示雨，否则选最接近中午的天气。"""
     noon = datetime(date.year, date.month, date.day, 12)
     closest, sky = timedelta(days=1), None
+    amounts = {r.get("datetime"): number(r.get("value"), 0) for r in rows(hourly, "precipitation")}
     snow_hours = set()
     for row in rows(hourly, "skycon"):
         when = forecast_time(row.get("datetime"))
@@ -532,24 +585,28 @@ def partial_day_sky(hourly, date):
         if not when or when.date() != date or condition not in SKYCON_MAP:
             continue
         if is_rain(condition):
-            return "RAIN"
+            return forecast_sky(condition, amounts.get(row.get("datetime")))
         if condition.endswith("_SNOW"):
             snow_hours.add(when)
         distance = abs(when - noon)
         if distance < closest:
             closest, sky = distance, condition
-    for row in rows(hourly, "precipitation"):
-        if number(row.get("value"), 0) < RAIN_THRESHOLD:
+    for raw, amount in amounts.items():
+        if amount < RAIN_THRESHOLD:
             continue
-        when = forecast_time(row.get("datetime"))
+        when = forecast_time(raw)
         if when and when.date() == date and when not in snow_hours:
-            return "RAIN"
+            return forecast_sky("RAIN", amount)
     return sky
 
 
 def daily_lines(daily, today, argos, hours_by_date, hourly):
     summaries = {}
-    sky = {r.get("date"): r.get("value") for r in rows(daily, "skycon")}
+    averages = {r.get("date"): number(r.get("avg")) for r in rows(daily, "precipitation")}
+    sky = {
+        r.get("date"): forecast_sky(r.get("value"), averages.get(r.get("date")), daily=True)
+        for r in rows(daily, "skycon")
+    }
     for row in rows(daily, "temperature"):
         raw = row.get("date")
         try:
@@ -601,8 +658,10 @@ def render(data, now_ts, argos=False, cached=False, indoor=None):
     )
     start = updated.replace(second=0, microsecond=0)
     times = sun_times(daily)
-    sky = daylight_sky(realtime_sky(rt), updated if stale else now, times)
-    rain = first_rain(hourly, values, now, start, sky) if not stale else None
+    metric_v2 = data.get("unit") == "metric:v2"
+    threshold = MINUTE_RAIN_MM if metric_v2 else RADAR_RAIN_THRESHOLD
+    sky = daylight_sky(realtime_sky(rt, metric_v2=metric_v2), updated if stale else now, times)
+    rain = first_rain(hourly, values, now, start, sky, threshold=threshold) if not stale else None
     emoji, symbol, desc = SKYCON_MAP.get(sky, UNKNOWN_SKY)
     if argos:
         title, title_style = f"{emoji}{desc} {temp:.1f}°C", "size=10"
@@ -649,7 +708,8 @@ def render(data, now_ts, argos=False, cached=False, indoor=None):
     section(indoor_lines(indoor, argos))
     if not stale:
         skip = max(0, int((now - start).total_seconds() // 60))
-        chart = render_rain_chart(values[skip:])
+        chart_start = start + timedelta(minutes=skip) if metric_v2 and not argos else None
+        chart = render_rain_chart(values[skip:120], threshold=threshold, native_start=chart_start)
         if chart:
             lines.extend(["---", f" | image={chart} refresh=true"])
     preview, hours_by_date = hourly_sections(hourly, times, now, argos)

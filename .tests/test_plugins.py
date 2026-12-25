@@ -134,6 +134,7 @@ class Weather(Isolated):
             http.return_value.__enter__.return_value.read.return_value = b'{"status":"ok"}'
             caiyun.fetch_weather(dict(token="localtest", lng=10, lat=20))
             request = http.call_args.args[0]
+            self.assertIn("unit=metric:v2", request.full_url)
             self.assertIn("hourlysteps=120", request.full_url)
             self.assertIn("dailysteps=15", request.full_url)
 
@@ -174,9 +175,11 @@ class Weather(Isolated):
     def test_partial_day_rain_priority(self):
         date = self.now.date()
         for condition, amount, expected in [
-            ("LIGHT_RAIN", 0, "RAIN"),
+            ("LIGHT_RAIN", 0, "LIGHT_RAIN"),
             ("RAIN", 0, "RAIN"),
-            ("CLOUDY", 0.1, "RAIN"),
+            ("RAIN", 0.08, "LIGHT_RAIN"),
+            ("HEAVY_RAIN", 0.08, "HEAVY_RAIN"),
+            ("CLOUDY", 0.1, "LIGHT_RAIN"),
             ("CLOUDY", 0.09, "CLEAR_DAY"),
             ("LIGHT_SNOW", 1, "CLEAR_DAY"),
         ]:
@@ -344,6 +347,38 @@ class Weather(Isolated):
         self.assertEqual(caiyun.daylight_sky("CLEAR_NIGHT", sunrise, {}), "CLEAR_NIGHT")
         self.assertEqual(caiyun.daylight_sky("LIGHT_RAIN", sunrise, times), "LIGHT_RAIN")
 
+    def test_forecast_rain_levels(self):
+        for amount, expected in [
+            (None, "RAIN"), (0.0606, "LIGHT_RAIN"), (0.08, "LIGHT_RAIN"),
+            (0.8989, "MODERATE_RAIN"), (2.87, "HEAVY_RAIN"), (12.8638, "STORM_RAIN"),
+        ]:
+            with self.subTest(amount=amount):
+                self.assertEqual(caiyun.forecast_sky("RAIN", amount), expected)
+        self.assertEqual(caiyun.forecast_sky("RAIN", 0.5, daily=True), "MODERATE_RAIN")
+        self.assertEqual(caiyun.forecast_sky("MODERATE_RAIN", 0.08), "MODERATE_RAIN")
+        self.assertNotEqual(caiyun.SKYCON_MAP["RAIN"][1], caiyun.SKYCON_MAP["MODERATE_RAIN"][1])
+
+    def test_light_rain_in_hourly_daily_and_more(self):
+        result = self.data["result"]
+        stamps = [(self.now + timedelta(hours=i)).strftime("%Y-%m-%d %H:00") for i in range(13)]
+        result["hourly"] = {
+            "temperature": [{"datetime": stamp, "value": 16} for stamp in stamps],
+            "skycon": [{"datetime": stamp, "value": "RAIN"} for stamp in stamps],
+            "precipitation": [{"datetime": stamp, "value": 0.08} for stamp in stamps],
+        }
+        dates = [(self.now.date() + timedelta(days=i)).isoformat() for i in range(8)]
+        result["daily"] = {
+            "temperature": [{"date": d, "min": 12, "max": 18} for d in dates],
+            "skycon": [{"date": d, "value": "RAIN"} for d in dates],
+            "precipitation": [{"date": d, "avg": 0.0677} for d in dates],
+        }
+        menu = caiyun.render(self.data, self.now.timestamp())
+        self.assertIn(":cloud.drizzle.fill: 现在 ", menu)
+        self.assertIn("-- :cloud.drizzle.fill: 22 ", menu)
+        self.assertIn(":cloud.drizzle.fill: 今天 12-16 ", menu)
+        self.assertIn("-- :cloud.drizzle.fill: 周三 12-23 ", menu)
+        self.assertNotIn(":cloud.rain.fill:", menu)
+
     def test_forecast_symbols(self):
         result = self.data["result"]
         result["hourly"]["skycon"] = [{"datetime": "2026-12-16 11:00", "value": "PARTLY_CLOUDY_DAY"}]
@@ -427,6 +462,60 @@ class Weather(Isolated):
         rt["skycon"] = "RAIN"
         local["status"] = "failed"
         self.assertEqual(caiyun.realtime_sky(rt), "RAIN")
+
+    def test_realtime_rain_mm_per_hour(self):
+        local = {"status": "ok"}
+        rt = {"skycon": "RAIN", "precipitation": {"local": local}}
+        for intensity, expected in [
+            (0.08, "LIGHT_RAIN"), (0.6596, "LIGHT_RAIN"), (3.44, "MODERATE_RAIN"),
+            (11.33, "HEAVY_RAIN"), (51.3, "STORM_RAIN"),
+        ]:
+            local["intensity"] = intensity
+            self.assertEqual(caiyun.realtime_sky(rt, metric_v2=True), expected)
+
+    def test_native_rain_chart_units_and_time(self):
+        self.data["unit"] = "metric:v2"
+        values = [0.079] * 10 + [0.08] * 110
+        self.data["result"]["minutely"] = {"status": "ok", "precipitation_2h": values}
+        now = self.now + timedelta(minutes=3)
+        with patch.object(sys, "platform", "darwin"), patch.object(
+            caiyun, "native_rain_chart", return_value="light,dark"
+        ) as chart:
+            menu = caiyun.render(self.data, now.timestamp())
+            self.assert_rain_title(menu, "10:25")
+            self.assertIn(" | image=light,dark refresh=true", menu)
+            chart.assert_called_once_with(values[3:], now.replace(tzinfo=None))
+            chart.reset_mock()
+            caiyun.render(self.data, now.timestamp(), cached=True)
+            caiyun.render(self.data, now.timestamp(), argos=True)
+            values[:] = [0.079] * 120
+            self.assertNotIn(" image=", caiyun.render(self.data, now.timestamp()))
+            self.data["unit"] = "metric"
+            self.assertIn("image=iVBOR", caiyun.render(self.data, now.timestamp()))
+            chart.assert_not_called()
+
+    def test_native_rain_chart_fallback(self):
+        self.data["unit"] = "metric:v2"
+        self.data["result"]["minutely"] = {"status": "ok", "precipitation_2h": [0.2] * 120}
+        with patch.object(sys, "platform", "darwin"), patch.object(
+            caiyun, "native_rain_chart", side_effect=subprocess.TimeoutExpired("swiftc", 15)
+        ):
+            menu = caiyun.render(self.data, self.now.timestamp())
+        self.assertIn(" | image=iVBOR", menu)
+        self.assertIn("11 11.0°", menu)
+
+    def test_chart_image_order_for_swiftbar_211(self):
+        cache = bar.plugin_dir("cache")
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "rain_chart").touch()
+        for version, expected in [
+            ("2.1.1", "iVBORdark,iVBORlight"),
+            ("", "iVBORlight,iVBORdark"),
+        ]:
+            with self.subTest(version=version), patch.dict(os.environ, SWIFTBAR_VERSION=version), patch.object(
+                subprocess, "run", return_value=Mock(stdout=b"iVBORlight,iVBORdark\n")
+            ):
+                self.assertEqual(caiyun.native_rain_chart([0.6] * 120, self.now), expected)
 
     def test_realtime_rain_takes_priority_unless_stale(self):
         self.data["result"]["minutely"] = {"status": "ok", "precipitation_2h": [0] * 15 + [1] * 105}
