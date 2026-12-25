@@ -233,6 +233,39 @@ class Codex(Isolated):
         self.assertNotIn("H 剩余", output(self.m.render, saved, 0))
         self.assertIn("待更新", output(self.m.render, saved, 400000))
 
+    @patch.dict(os.environ, SWIFTBAR="1")
+    def test_quota_chart(self):
+        windows = self.m.parse_windows(self.sample(10080))
+        saved = {"windows": windows, "ts": 1}
+        menu = output(self.m.render, saved, 0)
+        header = menu.splitlines()[0]
+        svg = base64.b64decode(header.split(" templateImage=")[1]).decode()
+        self.assertTrue(header.startswith(" | font='Sarasa Mono SC'"))
+        self.assertNotIn("<text", svg)
+        self.assertIn('width="30.00"', svg)
+        self.assertIn('d="M26.00 ', svg)
+        self.assertIn("W 距重置  3D 12H +10%", menu)
+
+        windows["10080"] = {"used": 48, "reset": 7 * 86400 / 4}
+        menu = output(self.m.render, saved, 0)
+        self.assertTrue(menu.startswith(" |"))
+        self.assertIn("-27%", menu)
+        windows["300"] = {"used": 0, "reset": None}
+        header = output(self.m.render, saved, 0, "离线").splitlines()[0]
+        self.assertTrue(header.startswith("· |"))
+        svg = base64.b64decode(header.split(" templateImage=")[1]).decode()
+        self.assertIn("Sarasa Mono SC", svg)
+        self.assertIn(">W<", svg)
+        self.assertIn(">H<", svg)
+        self.assertNotIn("%", svg)
+        self.assertEqual(svg.count("<path"), 1)
+
+        windows["10080"] = {"used": 100, "reset": 302400}
+        self.assertTrue(output(self.m.render, saved, 0).startswith("W 3D 12H |"))
+        self.assertTrue(output(self.m.render, saved, 400000).startswith("W 待更新 "))
+        del windows["300"]
+        self.assertTrue(output(self.m.render, saved, 0).startswith("3D 12H |"))
+
     def test_trend_and_reset(self):
         self.assertEqual(self.m.trend([[0, 1], [60, 2]], 98, 1000), [])
         self.assertIn("预计提前", " ".join(self.m.trend([[0, 10], [86400, 80]], 20, 86400)))

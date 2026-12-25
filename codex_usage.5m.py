@@ -8,6 +8,7 @@
 
 """Display ChatGPT Codex quota in SwiftBar."""
 
+import base64
 import json
 import math
 import sys
@@ -162,10 +163,37 @@ def trend(history, remaining, seconds_left):
     return lines
 
 
+def quota_image(bars):
+    """Draw used quota and an elapsed-time tick in a monochrome SwiftBar template."""
+    single = len(bars) == 1
+    height = 7 if single else 4
+    start = 1 if single and bars[0][0] == "W" else 10
+    width = start + 51
+    svg = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="18" '
+        f'font-family="Sarasa Mono SC, monospace" font-size="{13 if single else 10}">'
+    ]
+    for i, (name, used, elapsed) in enumerate(bars):
+        center = 9 if single else 4.5 + 9 * i
+        baseline = center + (4.5 if single else 3.5)
+        y = center - height / 2
+        if not single or name == "H":
+            svg.append(f'<text x="1" y="{baseline}">{name}</text>')
+        svg.append(f'<rect x="{start}" y="{y}" width="50" height="{height}" rx="2" opacity=".25"/>')
+        if used:
+            svg.append(f'<rect x="{start}" y="{y}" width="{used / 2:.2f}" height="{height}" rx="2"/>')
+        if elapsed is not None:
+            x = start + 50 * elapsed
+            svg.append(f'<path d="M{x:.2f} {y - 2}v{height + 4}" stroke="black" stroke-width="1.5"/>')
+    svg.append("</svg>")
+    return base64.b64encode("".join(svg).encode()).decode("ascii")
+
+
 def render(saved, now, error=""):
     week = saved["windows"].get(str(WEEK))
     short = saved["windows"].get(str(FIVE_HOURS))
-    title, rows = [], []
+    title, rows, bars = [], [], []
+    swiftbar = bool(os.getenv("SWIFTBAR"))
     week_diff = ""
     for name, window, minutes in [("W", week, WEEK), ("H", short, FIVE_HOURS)]:
         if not window:
@@ -182,25 +210,32 @@ def render(saved, now, error=""):
             value = "99%+"
         else:
             value = f"{used:.0f}%"
-        title.append(f"{name} {value}")
+        title.append(value if swiftbar and name == "W" and not short else f"{name} {value}")
         diff = ""
+        elapsed = None
         if left and 0 < left < minutes * 60:
-            diff = f" {progress_diff(used / 100, 1 - left / (minutes * 60)):+.0f}%"
-        if name == "W" and not exhausted:
+            elapsed = 1 - left / (minutes * 60)
+            diff = f" {progress_diff(used / 100, elapsed):+.0f}%"
+        if not expired and not exhausted:
+            bars.append((name, used, elapsed))
+        if not swiftbar and name == "W" and not exhausted:
             week_diff = diff
         if expired:
             rows.append(f"{name} 重置时间已过，等待新额度")
         else:
             rows.append(f"{name} 剩余  {100 - used:.1f}%")
             if left:
-                rows.append(f"{name} 距重置  {format_duration(left)}" + (diff if name == "H" else ""))
+                rows.append(f"{name} 距重置  {format_duration(left)}" + (diff if name == "H" or not exhausted else ""))
                 if name == "W" and not exhausted:
                     rows.append(f"每天可用  {min(100 - used, (100 - used) * DAY / left):.1f}%")
                     rows.extend(trend(saved.get("history", []), 100 - used, left))
         if name == "W" and exhausted and not expired:
             break
-    text = (" ".join(title) or "Codex") + week_diff
-    print(f"{text}{' ·' if error else ''} | {TITLE_STYLE}")
+    if swiftbar and bars and len(bars) == len(title):
+        print(f"{'·' if error else ''} | {TITLE_STYLE} templateImage={quota_image(bars)}")
+    else:
+        text = (" ".join(title) or "Codex") + week_diff
+        print(f"{text}{' ·' if error else ''} | {TITLE_STYLE}")
     print("---")
     if error:
         stamp = time.strftime("%m-%d %H:%M", time.localtime(saved["ts"]))
