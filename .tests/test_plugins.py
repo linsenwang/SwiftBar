@@ -301,7 +301,8 @@ class Codex(Isolated):
 class Local(Isolated):
     def setUp(self):
         super().setUp()
-        self.n = load("netnewswire_unread.5m.py")
+        name = "netnewswire_unread.5m.py"
+        self.n = load(name if (ROOT / name).is_file() else "." + name)
 
     def test_account_failure_preserves_last_count(self):
         self.n.ACCOUNTS_DIR.mkdir(parents=True)
