@@ -68,7 +68,8 @@ class Isolated(unittest.TestCase):
                 load(path)
 
     def test_syntax_and_paths(self):
-        subprocess.run(["/bin/zsh", "-n", str(ROOT / "hearing.5m.sh")], check=True)
+        for script in ("hearing.5m.sh", ".lib/raycast/toggle-background-sounds.sh"):
+            subprocess.run(["/bin/zsh", "-n", str(ROOT / script)], check=True)
         self.assertEqual(bar.label("a | b\nc"), "a ｜ b c")
         self.assertEqual(bar.quote("a b"), "'a b'")
         self.assertEqual(bar.plugin_dir("cache"), self.root / "cache")

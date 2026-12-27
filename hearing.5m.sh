@@ -23,6 +23,7 @@ JS
         /bin/rm -f "$failure"
     else
         : > "$failure"
+        exit 1
     fi
     exit 0
 fi
