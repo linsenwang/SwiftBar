@@ -507,6 +507,47 @@ class Weather(Isolated):
             self.assertIn("image=iVBOR", caiyun.render(self.data, now.timestamp()))
             chart.assert_not_called()
 
+    def test_minute_totals_across_midnight(self):
+        now = self.now.replace(hour=22, second=50)
+        self.data.update(unit="metric:v2", server_time=(now - timedelta(minutes=5)).timestamp())
+        result = self.data["result"]
+        # Skip five expired minutes. Only the first ten minutes of 00:00 are covered.
+        rates = [50] * 5 + [30] * 10 + [0] * 35 + [0.7] * 60 + [3] * 10
+        result["minutely"] = {"status": "ok", "precipitation_2h": rates}
+        stamps = [(now + timedelta(hours=i)).strftime("%Y-%m-%d %H:00") for i in range(3)]
+        result["hourly"] = {
+            "temperature": [{"datetime": t, "value": 12} for t in stamps],
+            "precipitation": [{"datetime": t, "value": 0.2} for t in stamps],
+        }
+        with patch.object(caiyun, "render_rain_chart", return_value="chart"):
+            menu = caiyun.render(self.data, now.timestamp())
+        self.assertIn("22:15–00:10 预计累计降水 6.2 mm，峰值 30.0 mm/h", menu)
+        self.assertIn("现在 12.0° 5.0mm", menu)
+        self.assertIn("22:15–23:00 预计累计降水 5.0 mm", menu)
+        self.assertIn("23 12.0° 0.7mm", menu)
+        self.assertIn("00 12.0° 0.2mm", menu)
+        self.assertIn("00:00–01:00 预计累计降水 0.2 mm", menu)
+
+    def test_minute_totals_require_valid_metric_data(self):
+        result = self.data["result"]
+        result["hourly"]["precipitation"] = [{"datetime": "2026-12-16 11:00", "value": 1}]
+        rates = [0] * 120
+        result["minutely"] = {"status": "ok", "precipitation_2h": rates}
+        self.data["unit"] = "metric:v2"
+        now = self.now.timestamp()
+        dry = caiyun.render(self.data, now)
+        self.assertNotIn("11 11.0° 1.0mm", dry)
+        self.assertNotIn(" image=", dry.splitlines()[0])
+        for invalid in (None, -1, float("nan")):
+            with self.subTest(invalid=invalid):
+                rates[45] = invalid
+                self.assertIn("11 11.0° 1.0mm", caiyun.render(self.data, now))
+        rates[45] = 0
+        self.assertIn("11 11.0° 1.0mm", caiyun.render(self.data, now, cached=True))
+        self.assertIn("11 11.0° 1.0mm", caiyun.render(self.data, now + 1801))
+        self.data["unit"] = "metric"
+        self.assertIn("11 11.0° 1.0mm", caiyun.render(self.data, now))
+
     def test_native_rain_chart_fallback(self):
         self.data["unit"] = "metric:v2"
         self.data["result"]["minutely"] = {"status": "ok", "precipitation_2h": [0.2] * 120}

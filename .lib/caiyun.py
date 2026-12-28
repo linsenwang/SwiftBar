@@ -457,7 +457,28 @@ def realtime_sky(rt, *, metric_v2=False):
     return "STORM_RAIN"
 
 
-def first_rain(hourly, minute_values, now, minute_start, sky=None, *, threshold=RADAR_RAIN_THRESHOLD):
+def minute_rain_by_hour(rates, start, now):
+    """仅汇总分钟预报完整覆盖的时段，返回累计量 (mm) 和平均速率 (mm/h)。"""
+    result = {}
+    begin = now.replace(second=0, microsecond=0)
+    hour = begin.replace(minute=0)
+    while True:
+        end = hour + timedelta(hours=1)
+        left = (begin - start) // timedelta(minutes=1)
+        right = (end - start) // timedelta(minutes=1)
+        if right > len(rates):
+            break
+        if left >= 0:
+            window = rates[left:right]
+            if None not in window:
+                total = math.fsum(window)
+                result[hour] = (total / 60, total / len(window))
+        hour = begin = end
+    return result
+
+
+def first_rain(hourly, minute_values, now, minute_start, sky=None, *,
+               threshold=RADAR_RAIN_THRESHOLD, covered_hours=()):
     if is_rain(sky):
         return now
     # A minute forecast is more specific than the overlapping whole-hour value.
@@ -469,6 +490,8 @@ def first_rain(hourly, minute_values, now, minute_start, sky=None, *, threshold=
     current = now.replace(minute=0, second=0, microsecond=0)
     for row in rows(hourly, "precipitation"):
         when = forecast_time(row.get("datetime"))
+        if when in covered_hours:
+            continue
         if when and current <= when < end and number(row.get("value"), 0) >= RAIN_THRESHOLD:
             return max(when, now)
     return None
@@ -546,7 +569,7 @@ def indoor_lines(indoor, argos):
     ]
 
 
-def hourly_sections(hourly, times, now, argos):
+def hourly_sections(hourly, times, now, argos, minute_rain):
     preview, by_date = [], {}
     preview_count = 0
     series = {
@@ -567,10 +590,11 @@ def hourly_sections(hourly, times, now, argos):
             preview_count += 1
         else:
             target = by_date.setdefault(when.date(), [])
-        rain = number(series["precipitation"].get(raw, {}).get("value"), 0)
+        hourly_rate = number(series["precipitation"].get(raw, {}).get("value"), 0)
+        rain, rate = minute_rain.get(when, (hourly_rate, hourly_rate))
         sky = series["skycon"].get(raw, {}).get("value")
         sky = daylight_sky(sky, now if when == start else when, times)
-        sky = forecast_sky(sky, rain)
+        sky = forecast_sky(sky, rate)
         emoji, symbol, desc = SKYCON_MAP.get(sky, UNKNOWN_SKY)
         parts = [stamp, f"{value:.1f}°"]
         if rain < RAIN_THRESHOLD and when < start + timedelta(days=1):
@@ -583,7 +607,12 @@ def hourly_sections(hourly, times, now, argos):
             parts.append(desc)
         if rain >= RAIN_THRESHOLD:
             parts.append(f"{rain:.1f}mm")
-        target.append(menu_line(" ".join(parts), argos, emoji, symbol))
+        line = menu_line(" ".join(parts), argos, emoji, symbol)
+        if not argos and rain >= RAIN_THRESHOLD:
+            begin = now if when == start and when in minute_rain else when
+            end = when + timedelta(hours=1)
+            line += f" tooltip='{begin:%H:%M}–{end:%H:%M} 预计累计降水 {rain:.1f} mm'"
+        target.append(line)
         _, sunset = times.get(when.date(), (None, None))
         if sunset and when <= sunset < when + timedelta(hours=1) and sunset >= now:
             target.append(menu_line(f"日落 {sunset:%H:%M}", argos, "🌇", "sunset.fill"))
@@ -676,15 +705,21 @@ def render(data, now_ts, argos=False, cached=False, indoor=None):
     stale = cached or now_ts - ts > 30 * 60
     hourly, daily = result.get("hourly") or {}, result.get("daily") or {}
     minute = result.get("minutely") or {}
-    values = (
-        [number(v, 0) for v in minute.get("precipitation_2h") or []] if minute.get("status") == "ok" else []
-    )
+    raw = minute.get("precipitation_2h") if minute.get("status") == "ok" and not stale else None
     start = updated.replace(second=0, microsecond=0)
+    skip = max(0, (now - start) // timedelta(minutes=1))
+    start += timedelta(minutes=skip)
+    # 缺测可在折线中按零绘制，但不能据此推算累计雨量。
+    rates = [v if number(v, -1) >= 0 else None for v in raw[skip:120]] if isinstance(raw, list) else []
+    values = [v or 0 for v in rates]
     times = sun_times(daily)
     metric_v2 = data.get("unit") == "metric:v2"
+    minute_rain = minute_rain_by_hour(rates, start, now) if metric_v2 else {}
     threshold = MINUTE_RAIN_MM if metric_v2 else RADAR_RAIN_THRESHOLD
     sky = daylight_sky(realtime_sky(rt, metric_v2=metric_v2), updated if stale else now, times)
-    rain = first_rain(hourly, values, now, start, sky, threshold=threshold) if not stale else None
+    rain = first_rain(
+        hourly, values, now, start, sky, threshold=threshold, covered_hours=minute_rain
+    ) if not stale else None
     rain_stamp = rain.strftime("%H:%M") if rain else None
     emoji, symbol, desc = SKYCON_MAP.get(sky, UNKNOWN_SKY)
     if argos:
@@ -723,12 +758,16 @@ def render(data, now_ts, argos=False, cached=False, indoor=None):
     section(details)
     section(indoor_lines(indoor, argos))
     if not stale:
-        skip = max(0, int((now - start).total_seconds() // 60))
-        chart_start = start + timedelta(minutes=skip) if metric_v2 and not argos else None
-        chart = render_rain_chart(values[skip:120], threshold=threshold, native_start=chart_start)
+        chart_start = start if metric_v2 and not argos else None
+        chart = render_rain_chart(values, threshold=threshold, native_start=chart_start)
         if chart:
-            lines.extend(["---", f" | image={chart} refresh=true"])
-    preview, hours_by_date = hourly_sections(hourly, times, now, argos)
+            line = f" | image={chart} refresh=true"
+            if chart_start and None not in rates:
+                end = start + timedelta(minutes=len(values))
+                line += (f" tooltip='{start:%H:%M}–{end:%H:%M} 预计累计降水 {math.fsum(values) / 60:.1f} mm"
+                         f"，峰值 {max(values):.1f} mm/h'")
+            lines.extend(["---", line])
+    preview, hours_by_date = hourly_sections(hourly, times, now, argos, minute_rain)
     section(preview)
     section(list(daily_lines(daily, now.date(), argos, hours_by_date, hourly)))
     lines.extend(["---", "刷新 | refresh=true", "彩云天气 | href=https://www.caiyunapp.com/h5/"])
