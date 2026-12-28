@@ -310,14 +310,26 @@ class Weather(Isolated):
                     self.assertEqual(config["colors"], [cloud, color])
 
     def test_partly_cloudy_rain_time(self):
+        self.data["result"]["hourly"]["precipitation"] = [{"datetime": "2026-12-16 11:00", "value": 1}]
+        for period, symbol in [("DAY", "cloud.sun.fill"), ("NIGHT", "cloud.moon.fill")]:
+            with self.subTest(period=period), patch.object(caiyun, "cloudy_rain_image", return_value="png") as draw:
+                self.data["result"]["realtime"]["skycon"] = "PARTLY_CLOUDY_" + period
+                header = caiyun.render(self.data, self.now.timestamp()).splitlines()[0]
+                draw.assert_called_once_with("11:00", symbol)
+                self.assertTrue(header.startswith("5.0 |"))
+                self.assertIn(" valign=-1 image=png", header)
+                self.assertNotIn("sfimage=", header)
+                self.assertNotIn("ansi=", header)
+
+    def test_cloudy_rain_time_fallback(self):
         self.data["result"]["realtime"]["skycon"] = "PARTLY_CLOUDY_DAY"
         self.data["result"]["minutely"] = {"status": "ok", "precipitation_2h": [0] * 15 + [1] * 105}
-        header = caiyun.render(self.data, self.now.timestamp()).splitlines()[0]
-        self.assertTrue(header.startswith("\x1b[38;5;178m10:30\x1b[0m 5.0 |"))
-        self.assertIn(" valign=-1 ", header)
-        self.assertIn("sfimage=cloud.sun.fill", header)
-        self.assertIn("ansi=true", header)
-        self.assertNotIn(" image=", header)
+        with patch.object(caiyun, "rain_renderer", side_effect=OSError):
+            header = caiyun.render(self.data, self.now.timestamp()).splitlines()[0]
+        self.assertTrue(header.startswith(":cloud.sun.fill: 5.0 |"))
+        self.assertNotIn("sfimage=", header)
+        svg = base64.b64decode(header.split(" image=")[1]).decode()
+        self.assertIn('fill="#EBAF00">10:30</text>', svg)
 
     def test_hourly_icon_uses_local_sunset(self):
         result = self.data["result"]
@@ -623,8 +635,9 @@ class Codex(Isolated):
         self.assertTrue(header.startswith("· |"))
         svg = base64.b64decode(header.split(" templateImage=")[1]).decode()
         self.assertIn("Sarasa Mono SC", svg)
-        self.assertIn(">W<", svg)
-        self.assertIn(">H<", svg)
+        self.assertIn('font-size="9.5"', svg)
+        self.assertIn('y="8.0">W<', svg)
+        self.assertIn('y="17.0">H<', svg)
         self.assertNotIn("%", svg)
         self.assertEqual(svg.count("<path"), 1)
 
@@ -633,6 +646,18 @@ class Codex(Isolated):
         self.assertTrue(output(self.m.render, saved, 400000).startswith("W 待更新 "))
         del windows["300"]
         self.assertTrue(output(self.m.render, saved, 0).startswith("3D 12H |"))
+
+    @patch.dict(os.environ, SWIFTBAR="1")
+    def test_usage_title_alignment(self):
+        saved = {"windows": self.m.parse_windows(self.sample(300))}
+        header, body = output(self.m.render, saved, 0).split("\n", 1)
+        svg = base64.b64decode(header.split(" templateImage=")[1]).decode()
+        self.assertIn('y="14">H<', svg)
+        self.assertNotIn("valign=", body)
+        saved["windows"]["300"]["used"] = 100
+        for now in (0, 400000):
+            header = output(self.m.render, saved, now).splitlines()[0]
+            self.assertIn("size=13 valign=-1", header)
 
     def test_trend_and_reset(self):
         self.assertEqual(self.m.trend([[0, 1], [60, 2]], 98, 1000), [])

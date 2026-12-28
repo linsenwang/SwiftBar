@@ -26,7 +26,7 @@ CACHE = plugin_dir("cache", __file__) / "limits.json"
 WEEK, FIVE_HOURS = 10080, 300
 DAY = 86400
 
-TITLE_STYLE = "font='Sarasa Mono SC' refresh=true size=13"
+TITLE_STYLE = "font='Sarasa Mono SC' refresh=true size=13 valign=-1"
 ROW_STYLE = "refresh=true font='Sarasa Mono SC' size=13"
 USAGE_URL = "https://chatgpt.com/settings/usage?tab=analytics"
 
@@ -171,14 +171,15 @@ def quota_image(bars):
     width = start + 51
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="18" '
-        f'font-family="Sarasa Mono SC, monospace" font-size="{13 if single else 10}">'
+        f'font-family="Sarasa Mono SC, monospace" font-size="{13 if single else 9.5}">'
     ]
     for i, (name, used, elapsed) in enumerate(bars):
         center = 9 if single else 4.5 + 9 * i
-        baseline = center + (4.5 if single else 3.5)
+        # Retina 下字母高度分别为 20 和 14 像素，基线与进度条中心相差半个字高。
+        baseline = center + (5 if single else 3.5)
         y = center - height / 2
         if not single or name == "H":
-            svg.append(f'<text x="1" y="{baseline}">{name}</text>')
+            svg.append(f'<text x="1.5" y="{baseline}">{name}</text>')
         svg.append(f'<rect x="{start}" y="{y}" width="50" height="{height}" rx="2" opacity=".25"/>')
         if used:
             svg.append(f'<rect x="{start}" y="{y}" width="{used / 2:.2f}" height="{height}" rx="2"/>')
@@ -285,7 +286,7 @@ def main():
         except (KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError):
             pass
     print(
-        f"Codex ? | refresh=true\n---\n{label(error)} | refresh=true\n立即刷新 | refresh=true\nUsage | href={USAGE_URL}"
+        f"Codex ? | {TITLE_STYLE}\n---\n{label(error)} | refresh=true\n立即刷新 | refresh=true\nUsage | href={USAGE_URL}"
     )
 
 

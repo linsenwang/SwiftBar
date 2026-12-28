@@ -25,7 +25,6 @@ RAIN_THRESHOLD = 0.1
 RADAR_RAIN_THRESHOLD = 0.05
 MINUTE_RAIN_MM = 0.08  # metric:v2 的分钟降水速率，单位 mm/h。
 RAIN_TIME_COLOR = "#EBAF00"
-RAIN_TIME_ANSI = 178  # 多云时用 ANSI 调色板中相近的金黄色。
 LOG_APPARENT_ENABLED = False
 LOG_INTERVAL_MINUTES = 30
 
@@ -134,8 +133,8 @@ def _rain_color(val):
         return (160, 20, 20, 230)
 
 
-def native_rain_chart(values, start):
-    """仅在有雨时调用 Swift Charts，编译产物留在本机插件缓存。"""
+def rain_renderer():
+    """降雨图和多云标题共用本机缓存中的 Swift 绘图程序。"""
     source = Path(__file__).with_name("rain_chart.swift")
     cache = plugin_dir("cache")
     binary = cache / "rain_chart"
@@ -148,7 +147,10 @@ def native_rain_chart(values, start):
                 capture_output=True, check=True, timeout=15,
             )
             target.replace(binary)
+    return binary
 
+
+def native_rain_chart(values, start):
     # 两条刻度位于纵轴的 1/4 和 3/4，保证一位小数能准确标注。
     ceiling = max(1, math.ceil(max(values) / 0.4)) * 0.4
     levels = [v for v in (0, 0.05, 0.5, 2.5, 8, 15.9) if v < ceiling] + [ceiling]
@@ -161,7 +163,7 @@ def native_rain_chart(values, start):
         ],
     }
     result = subprocess.run(
-        [str(binary)], input=json.dumps(payload).encode(), capture_output=True, check=True, timeout=4,
+        [str(rain_renderer())], input=json.dumps(payload).encode(), capture_output=True, check=True, timeout=4,
     )
     images = result.stdout.decode("ascii").strip()
     if not re.fullmatch(r"iVBOR[A-Za-z0-9+/=]+,iVBOR[A-Za-z0-9+/=]+", images):
@@ -490,16 +492,37 @@ ARGOS_STYLE = "font='Noto Sans CJK SC' size=9"
 PARTLY_CLOUDY = {"cloud.sun.fill", "cloud.moon.fill"}
 
 
-def swiftbar_icon(symbol):
-    if symbol not in PARTLY_CLOUDY:
-        return f":{symbol}:", f"symbolize=true sfsize=13 sfcolor={SF_COLORS[symbol]}"
-
+def cloud_palette(symbol):
     # 调色板先画云，再画太阳或月亮。sfconfig 每层只接受一个颜色值。
     theme = 1 if os.getenv("OS_APPEARANCE", "").lower() == "dark" else 0
-    colors = [SF_COLORS[name].split(",")[theme] for name in ("cloud.fill", symbol)]
-    config = {"renderingMode": "Palette", "colors": colors, "scale": "medium"}
-    encoded = base64.b64encode(json.dumps(config).encode()).decode("ascii")
-    return "", f"sfimage={symbol} sfconfig={encoded}"
+    return [SF_COLORS[name].split(",")[theme] for name in ("cloud.fill", symbol)]
+
+
+def cloudy_rain_image(stamp, symbol):
+    result = subprocess.run(
+        [str(rain_renderer()), "--title", stamp, RAIN_TIME_COLOR, symbol, *cloud_palette(symbol)],
+        capture_output=True, check=True, timeout=4,
+    )
+    image = result.stdout.decode("ascii").strip()
+    if not re.fullmatch(r"iVBOR[A-Za-z0-9+/=]+", image):
+        raise ValueError("无效的降雨标题图")
+    return image
+
+
+def swiftbar_icon(symbol, rain_stamp=None):
+    if symbol in PARTLY_CLOUDY:
+        if not rain_stamp:
+            config = {"renderingMode": "Palette", "colors": cloud_palette(symbol), "scale": "medium"}
+            encoded = base64.b64encode(json.dumps(config).encode()).decode("ascii")
+            return "", f"sfimage={symbol} sfconfig={encoded}"
+        try:
+            return "", f"image={cloudy_rain_image(rain_stamp, symbol)}"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass  # Swift 不可用时使用内嵌单色图标，仍将黄色时间放在最左边。
+    params = f"symbolize=true sfsize=13 sfcolor={SF_COLORS[symbol]}"
+    if rain_stamp:
+        params += f" image={rain_time_image(rain_stamp)}"
+    return f":{symbol}:", params
 
 
 def menu_line(text, argos, emoji="", symbol=""):
@@ -662,26 +685,19 @@ def render(data, now_ts, argos=False, cached=False, indoor=None):
     threshold = MINUTE_RAIN_MM if metric_v2 else RADAR_RAIN_THRESHOLD
     sky = daylight_sky(realtime_sky(rt, metric_v2=metric_v2), updated if stale else now, times)
     rain = first_rain(hourly, values, now, start, sky, threshold=threshold) if not stale else None
+    rain_stamp = rain.strftime("%H:%M") if rain else None
     emoji, symbol, desc = SKYCON_MAP.get(sky, UNKNOWN_SKY)
     if argos:
         title, title_style = f"{emoji}{desc} {temp:.1f}°C", "size=10"
+        if rain_stamp:
+            title = f'<span foreground="{RAIN_TIME_COLOR}">{rain_stamp}</span> {title}'
     else:
-        icon, params = swiftbar_icon(symbol)
+        icon, params = swiftbar_icon(symbol, rain_stamp)
         title = f"{icon} {temp:.1f}".lstrip()
         # Sarasa Mono SC 在菜单栏中略偏高，仅将标题基线下移 1 pt。
         title_style = f"{SWIFTBAR_STYLE} valign=-1 {params}"
     if stale:
         title += " ·"
-    if rain:
-        rain_stamp = rain.strftime("%H:%M")
-        if argos:
-            title = f'<span foreground="{RAIN_TIME_COLOR}">{rain_stamp}</span> {title}'
-        elif symbol in PARTLY_CLOUDY:
-            # sfimage 与降雨时间的 image 共用图位，改用 ANSI 文字。
-            title = f"\x1b[38;5;{RAIN_TIME_ANSI}m{rain_stamp}\x1b[0m {title}"
-            title_style += " ansi=true symbolize=false"
-        else:
-            title_style += f" image={rain_time_image(rain_stamp)}"
     lines = [title + " | refresh=true " + title_style]
 
     def section(items):

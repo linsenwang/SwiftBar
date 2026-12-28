@@ -94,20 +94,50 @@ struct RainChart: View {
 
 @main
 struct RenderRain {
+    @MainActor static func png<V: View>(_ view: V) -> String {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        guard let image = renderer.cgImage else { exit(1) }
+        let bitmap = NSBitmapImageRep(cgImage: image)
+        bitmap.size = NSSize(width: image.width / 2, height: image.height / 2)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else { exit(1) }
+        return data.base64EncodedString()
+    }
+
+    // SwiftBar 将 sfimage 固定在文字左边，预报有雨时需把时间和双色图标一起绘制。
+    @MainActor static func title(_ args: [String]) -> String {
+        func color(_ hex: String) -> Color {
+            guard let rgb = UInt32(hex.dropFirst(), radix: 16) else { exit(1) }
+            return Color(.sRGB, red: Double(rgb >> 16) / 255,
+                         green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
+        }
+        guard args.count == 5, NSImage(systemSymbolName: args[2], accessibilityDescription: nil) != nil else { exit(1) }
+        let view = HStack(spacing: 7) {
+            Text(args[0]).font(.custom("Sarasa Mono SC", size: 13))
+                .foregroundStyle(color(args[1])).frame(width: 34)
+            Image(systemName: args[2]).font(.system(size: 13))
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(color(args[3]), color(args[4]))
+                .frame(width: 20)
+                .offset(y: 0.5)
+        }
+        .padding(.trailing, 5)
+        .frame(height: 18)
+        return png(view)
+    }
+
     @MainActor static func main() throws {
+        if CommandLine.arguments.dropFirst().first == "--title" {
+            print(title(Array(CommandLine.arguments.dropFirst(2))))
+            return
+        }
         let input = FileHandle.standardInput.readDataToEndOfFile()
         let forecast = try JSONDecoder().decode(Forecast.self, from: input)
         guard forecast.values.count >= 2, forecast.stops.allSatisfy({ $0.rgb.count == 3 }) else { exit(1) }
         var images: [String] = []
         for scheme in [ColorScheme.light, .dark] {
             let view = RainChart(forecast: forecast).environment(\.colorScheme, scheme)
-            let renderer = ImageRenderer(content: view)
-            renderer.scale = 2
-            guard let image = renderer.cgImage else { exit(1) }
-            let bitmap = NSBitmapImageRep(cgImage: image)
-            bitmap.size = NSSize(width: image.width / 2, height: image.height / 2)
-            guard let data = bitmap.representation(using: .png, properties: [:]) else { exit(1) }
-            images.append(data.base64EncodedString())
+            images.append(png(view))
         }
         print(images.joined(separator: ","))
     }
