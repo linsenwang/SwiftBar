@@ -770,13 +770,22 @@ class Local(Isolated):
 
     def test_betterdisplay_expiry(self):
         b = load("betterdisplay_reinit.py")
+        idle = output(b.render)
+        self.assertTrue(idle.startswith(" | templateImage="))
+        icon = idle.split("templateImage=")[1].split()[0]
+        self.assertIn(b"<svg", base64.b64decode(icon, validate=True))
+        self.assertIn("param2=--reinit", idle)
+        bar.write_json(b.STATE_PATH, {"ts": time.time(), "ok": False})
+        self.assertTrue(output(b.render).startswith(f"✕ | templateImage={icon} "))
         bar.write_json(b.STATE_PATH, {"ts": time.time(), "ok": True})
-        self.assertIn("Mi ✓", output(b.render))
+        self.assertTrue(output(b.render).startswith(f"✓ | templateImage={icon} "))
         with patch.object(b, "refresh") as refresh, patch.object(time, "sleep"):
             b.clear_after(10)
             refresh.assert_not_called()
             b.clear_after(bar.read_json(b.STATE_PATH)["ts"])
             refresh.assert_called_once_with("betterdisplay_reinit")
+        with patch.object(time, "time", return_value=time.time() + b.DONE_TTL):
+            self.assertEqual(output(b.render), idle)
 
 
 class Disabled(Isolated):

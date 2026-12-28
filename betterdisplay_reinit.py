@@ -15,6 +15,7 @@ SwiftBar 插件: BetterDisplay 重初始化显示器
 执行结果（成功 ✓ / 失败 ✕）会在标题上停留一小会儿。
 """
 
+import base64
 import subprocess
 import sys
 import time
@@ -24,11 +25,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / ".lib"))
 from bar import cache_json, label, lock, plugin_dir, quote, read_json, refresh
 
 CLI = "/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay"
-TITLE = "Mi"
 DISPLAY_NAME = "Mi Monitor"
 STATE_PATH = plugin_dir("cache", __file__) / "last.json"
 CLI_TIMEOUT = 30
 DONE_TTL = 40
+
+# 镂空刷新箭头，随菜单栏的深浅外观自动着色。
+ICON = base64.b64encode(b"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="18">
+  <path fill-rule="evenodd" d="M2 2h12q2 0 2 2v7.5q0 2-2 2H2q-2 0-2-2V4q0-2 2-2Z
+    M11.75 9.35A4.1 4.1 0 1 1 11 4.95L12.25 3.7V7.5H8.45L10 5.95
+    A2.7 2.7 0 1 0 10.46 8.8A.7.7 0 0 1 11.75 9.35Z"/>
+  <path d="M6 13h4l.5 2H11.5a.6.6 0 0 1 0 1.2h-7a.6.6 0 0 1 0-1.2H5.5Z"/>
+</svg>""").decode("ascii")
 
 
 def reinit() -> None:
@@ -64,18 +72,19 @@ def clear_after(token):
 
 def render():
     state = read_json(STATE_PATH)
-    title, tooltip, color = TITLE, f"重新初始化 {DISPLAY_NAME}（BetterDisplay）", ""
+    status, tooltip, color = "", f"重新初始化 {DISPLAY_NAME}（BetterDisplay）", ""
     if 0 <= time.time() - state.get("ts", 0) < DONE_TTL:
         if state.get("ok"):
-            title, color = TITLE + " ✓", " color=green"
+            status, color = "✓", " color=green"
         else:
-            title, color = TITLE + " ✕", " color=red"
+            status, color = "✕", " color=red"
             tooltip = (
                 label(state.get("output", ""))[:140].replace('"', "”").replace("'", "’")
                 or "初始化失败，点击重试"
             )
     print(
-        f"{title} | bash={quote(sys.executable)} param1={quote(Path(__file__).resolve())} "
+        f"{status} | templateImage={ICON} bash={quote(sys.executable)} "
+        f"param1={quote(Path(__file__).resolve())} "
         f"param2=--reinit terminal=false refresh=true size=10 tooltip={quote(tooltip)}{color}"
     )
 
