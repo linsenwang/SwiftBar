@@ -104,13 +104,30 @@ struct RenderRain {
         return data.base64EncodedString()
     }
 
+    static func color(_ hex: String) -> Color {
+        guard let rgb = UInt32(hex.dropFirst(), radix: 16) else { exit(1) }
+        return Color(.sRGB, red: Double(rgb >> 16) / 255,
+                     green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
+    }
+
+    // 只给主菜单的图标加左边距，保留图标与文字之间的原生间距。
+    @MainActor static func menuIcons(_ palettes: [String: [String]]) -> [String: String] {
+        var images: [String: String] = [:]
+        for (symbol, colors) in palettes {
+            guard let first = colors.first, NSImage(systemSymbolName: symbol, accessibilityDescription: nil) != nil
+            else { continue }
+            let icon = Image(systemName: symbol).font(.system(size: 13))
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(color(first), color(colors.last ?? first))
+                .frame(width: 20, height: 18)
+                .padding(.leading, 26)
+            images[symbol] = png(icon)
+        }
+        return images
+    }
+
     // SwiftBar 将 sfimage 固定在文字左边，预报有雨时需把时间和双色图标一起绘制。
     @MainActor static func title(_ args: [String]) -> String {
-        func color(_ hex: String) -> Color {
-            guard let rgb = UInt32(hex.dropFirst(), radix: 16) else { exit(1) }
-            return Color(.sRGB, red: Double(rgb >> 16) / 255,
-                         green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
-        }
         guard args.count == 5, NSImage(systemSymbolName: args[2], accessibilityDescription: nil) != nil else { exit(1) }
         let view = HStack(spacing: 7) {
             Text(args[0]).font(.custom("Sarasa Mono SC", size: 13))
@@ -132,6 +149,11 @@ struct RenderRain {
             return
         }
         let input = FileHandle.standardInput.readDataToEndOfFile()
+        if CommandLine.arguments.dropFirst().first == "--menu-icons" {
+            let palettes = try JSONDecoder().decode([String: [String]].self, from: input)
+            FileHandle.standardOutput.write(try JSONEncoder().encode(menuIcons(palettes)))
+            return
+        }
         let forecast = try JSONDecoder().decode(Forecast.self, from: input)
         guard forecast.values.count >= 2, forecast.stops.allSatisfy({ $0.rgb.count == 3 }) else { exit(1) }
         var images: [String] = []

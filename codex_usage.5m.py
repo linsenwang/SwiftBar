@@ -6,7 +6,7 @@
 # <swiftbar.hideSwiftBar>true</swiftbar.hideSwiftBar>
 # <swiftbar.runInBash>false</swiftbar.runInBash>
 
-"""Display ChatGPT Codex quota in SwiftBar."""
+"""Display ChatGPT Codex quota and public reset announcements in SwiftBar."""
 
 import base64
 import json
@@ -20,14 +20,16 @@ import subprocess
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / ".lib"))
+import codex_resets
 from bar import cache_json, format_duration, label, lock, plugin_dir, progress_diff, read_json
 
 CACHE = plugin_dir("cache", __file__) / "limits.json"
+RESETS = CACHE.with_name("resets.json")
 WEEK, FIVE_HOURS = 10080, 300
 DAY = 86400
 
 TITLE_STYLE = "font='Sarasa Mono SC' refresh=true size=13 valign=-1"
-ROW_STYLE = "refresh=true font='Sarasa Mono SC' size=13"
+ROW_STYLE = "font='Sarasa Mono SC' size=13"
 USAGE_URL = "https://chatgpt.com/settings/usage?tab=analytics"
 
 
@@ -36,7 +38,7 @@ def fetch_usage():
     path = os.pathsep.join((os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin"))
     codex = shutil.which("codex", path=path)
     if not codex:
-        raise RuntimeError("找不到 Codex CLI")
+        raise RuntimeError("Codex CLI not found")
 
     env = {**os.environ, "PATH": path}
     with subprocess.Popen(
@@ -66,7 +68,7 @@ def fetch_usage():
                     raise TimeoutError
                 chunk = os.read(server.stdout.fileno(), 65536)
                 if not chunk:
-                    raise RuntimeError("Codex app-server 提前退出")
+                    raise RuntimeError("Codex app-server exited early")
                 buffer += chunk
             line, buffer = buffer.split(b"\n", 1)
             return json.loads(line)
@@ -76,14 +78,14 @@ def fetch_usage():
             while (response := receive()).get("id") != 1:
                 pass
             if "result" not in response:
-                raise RuntimeError("Codex app-server 初始化失败")
+                raise RuntimeError("Could not initialize Codex app-server")
             send("initialized")
             send("account/rateLimits/read", 2)
             while (response := receive()).get("id") != 2:
                 pass
             if "result" not in response:
                 code = response.get("error", {}).get("code", "?")
-                raise RuntimeError(f"请检查 Codex 的 ChatGPT 登录及网络（RPC {code}）")
+                raise RuntimeError(f"Check your ChatGPT sign-in and network (RPC {code})")
             return response["result"]
         finally:
             close_server(server)
@@ -121,7 +123,7 @@ def parse_windows(quota):
             reset = None
         result[str(int(length))] = {"used": used, "reset": reset}
     if not result:
-        raise RuntimeError("暂未返回周额度或 5 小时额度")
+        raise RuntimeError("No weekly or 5-hour quota available")
     return result
 
 
@@ -143,6 +145,10 @@ def history_for(old, week, now):
     return history
 
 
+def duration(seconds):
+    return format_duration(seconds) if seconds >= 1 else "<1s"
+
+
 def trend(history, remaining, seconds_left):
     if len(history) < 2 or seconds_left <= 0 or remaining <= 0:
         return []
@@ -153,44 +159,76 @@ def trend(history, remaining, seconds_left):
         return []
     delta = max(0, used - baseline)
     hours = "24" if abs(span - DAY) <= 900 else f"{span / 3600:.1f}"
-    lines = [f"近 {hours}h 消耗  {delta:.1f}%"]
+    lines = [f"Used {delta:.1f}% in the last {hours}h"]
     if delta:
         seconds = remaining * span / delta
         if seconds < seconds_left:
-            lines.append("按近期速度预计提前用完  " + format_duration(seconds_left - seconds))
+            lines.append("Expected to run out " + duration(seconds_left - seconds) + " early")
         else:
-            lines.append("按近期速度预计可用至重置")
+            lines.append("Expected to last until reset")
     return lines
 
 
-def quota_image(bars):
-    """Draw used quota and an elapsed-time tick in a monochrome SwiftBar template."""
+def quota_image(bars, color="black", ink="black"):
+    """Tint the quota track and fill, keeping labels and elapsed-time ticks legible."""
     single = len(bars) == 1
     height = 7 if single else 4
     start = 1 if single and bars[0][0] == "W" else 10
     width = start + 51
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="18" '
-        f'font-family="Sarasa Mono SC, monospace" font-size="{13 if single else 9.5}">'
+        f'font-family="Sarasa Mono SC, monospace" font-size="{13 if single else 9.5}" fill="{color}">'
     ]
     for i, (name, used, elapsed) in enumerate(bars):
         center = 9 if single else 4.5 + 9 * i
-        # Retina 下字母高度分别为 20 和 14 像素，基线与进度条中心相差半个字高。
+        # Align the baseline half a cap height below the center of each bar.
         baseline = center + (5 if single else 3.5)
         y = center - height / 2
         if not single or name == "H":
-            svg.append(f'<text x="1.5" y="{baseline}">{name}</text>')
-        svg.append(f'<rect x="{start}" y="{y}" width="50" height="{height}" rx="2" opacity=".25"/>')
+            svg.append(f'<text fill="{ink}" x="1.5" y="{baseline}">{name}</text>')
+        opacity = ".25" if color == "black" else ".4"
+        svg.append(f'<rect x="{start}" y="{y}" width="50" height="{height}" rx="2" opacity="{opacity}"/>')
         if used:
             svg.append(f'<rect x="{start}" y="{y}" width="{used / 2:.2f}" height="{height}" rx="2"/>')
         if elapsed is not None:
             x = start + 50 * elapsed
-            svg.append(f'<path d="M{x:.2f} {y - 2}v{height + 4}" stroke="black" stroke-width="1.5"/>')
+            svg.append(f'<path d="M{x:.2f} {y - 2}v{height + 4}" stroke="{color}" stroke-width="1.5"/>')
+            # Increase contrast only where the tick overlaps the filled segment.
+            if color != "black" and elapsed * 100 <= used:
+                svg.append(f'<path d="M{x:.2f} {y}v{height}" stroke="{ink}" opacity=".4" stroke-width="1.5"/>')
     svg.append("</svg>")
     return base64.b64encode("".join(svg).encode()).decode("ascii")
 
 
-def render(saved, now, error=""):
+def title_line(text, indicator, bars=None):
+    style = TITLE_STYLE
+    if indicator:
+        notice, color = indicator
+        text = f"{text} {notice}".strip()
+        style += f" color={color}"
+        if bars:
+            colors = color.split(",")
+            light = quota_image(bars, colors[0], "black")
+            dark = quota_image(bars, colors[-1], "white")
+            style += f" image={light},{dark}"
+    elif bars:
+        style += " templateImage=" + quota_image(bars)
+    print(f"{text} | {style}")
+
+
+def columns(left, right):
+    # Fit "Reset by  01-01 16:00" and align the right edge of each value.
+    if not right:
+        return left
+    return left + "  " + right.rjust(19 - len(left))
+
+
+def usage_row(left, right, tooltip=""):
+    line = f"{columns(left, right)} | {ROW_STYLE} refresh=true"
+    return line + (f" tooltip='{tooltip}'" if tooltip else "")
+
+
+def render(saved, now, error="", indicator=None):
     week = saved["windows"].get(str(WEEK))
     short = saved["windows"].get(str(FIVE_HOURS))
     title, rows, bars = [], [], []
@@ -204,9 +242,9 @@ def render(saved, now, error=""):
         expired = left is not None and left <= 0
         exhausted = used >= 100
         if expired:
-            value = "待更新"
+            value = "Updating"
         elif exhausted and left:
-            value = format_duration(left)
+            value = duration(left)
         elif 99.5 <= used < 100:
             value = "99%+"
         else:
@@ -216,36 +254,34 @@ def render(saved, now, error=""):
         elapsed = None
         if left and 0 < left < minutes * 60:
             elapsed = 1 - left / (minutes * 60)
-            diff = f" {progress_diff(used / 100, elapsed):+.0f}%"
+            diff = f"{progress_diff(used / 100, elapsed):+.0f}%"
         if not expired and not exhausted:
             bars.append((name, used, elapsed))
         if not swiftbar and name == "W" and not exhausted:
-            week_diff = diff
+            week_diff = f" {diff}" if diff else ""
         if expired:
-            rows.append(f"{name} 重置时间已过，等待新额度")
+            rows.append(usage_row(name, "Updating"))
         else:
-            rows.append(f"{name} 剩余  {100 - used:.1f}%")
+            rows.append(usage_row(name, f"{100 - used:.1f}%"))
             if left:
-                rows.append(f"{name} 距重置  {format_duration(left)}" + (diff if name == "H" or not exhausted else ""))
+                rows.append(usage_row(duration(left), diff if name == "H" or not exhausted else ""))
                 if name == "W" and not exhausted:
-                    rows.append(f"每天可用  {min(100 - used, (100 - used) * DAY / left):.1f}%")
-                    rows.extend(trend(saved.get("history", []), 100 - used, left))
+                    daily = min(100 - used, (100 - used) * DAY / left)
+                    tip = " · ".join(trend(saved.get("history", []), 100 - used, left))
+                    rows.append(usage_row("Daily", f"{daily:.1f}%", tip))
         if name == "W" and exhausted and not expired:
             break
     if swiftbar and bars and len(bars) == len(title):
-        print(f"{'·' if error else ''} | {TITLE_STYLE} templateImage={quota_image(bars)}")
+        title_line("·" if error else "", indicator, bars)
     else:
         text = (" ".join(title) or "Codex") + week_diff
-        print(f"{text}{' ·' if error else ''} | {TITLE_STYLE}")
+        title_line(text + (" ·" if error else ""), indicator)
     print("---")
     if error:
         stamp = time.strftime("%m-%d %H:%M", time.localtime(saved["ts"]))
-        print(f"缓存于 {stamp} · {label(error)} | color=#FF9500 refresh=true")
+        print(f"Cached at {stamp} · {label(error)} | color=#FF9500 refresh=true")
     for row in rows:
-        print(f"{row} | {ROW_STYLE}")
-    print("---")
-    print("立即刷新 | refresh=true")
-    print(f"Usage | href={USAGE_URL}")
+        print(row)
 
 
 def read_usage():
@@ -268,26 +304,36 @@ def read_usage():
         return saved
 
 
-def main():
+def render_usage(indicator):
     try:
-        render(read_usage(), time.time())
+        render(read_usage(), time.time(), indicator=indicator)
         return
     except TimeoutError:
-        error = "读取 Codex 用量超时"
+        error = "Codex usage request timed out"
     except RuntimeError as exc:
         error = str(exc)
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
-        error = "无法读取 Codex app-server 响应"
+        error = "Could not read Codex app-server response"
     saved = read_json(CACHE)
     if saved.get("windows") and saved.get("ts"):
         try:
-            render(saved, time.time(), error)
+            render(saved, time.time(), error, indicator)
             return
         except (KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError):
             pass
-    print(
-        f"Codex ? | {TITLE_STYLE}\n---\n{label(error)} | refresh=true\n立即刷新 | refresh=true\nUsage | href={USAGE_URL}"
-    )
+    title_line("Codex ?", indicator)
+    print(f"---\n{label(error)} | refresh=true")
+
+
+def main():
+    indicator, forecast, warning = codex_resets.menu(RESETS)
+    render_usage(indicator)
+    if forecast:
+        print("---")
+        print(f"{columns(*forecast)} | {ROW_STYLE} href={codex_resets.SITE}")
+    print("---")
+    print(f"Codex Resets{warning} | {ROW_STYLE} href={codex_resets.SITE}")
+    print(f"Usage | {ROW_STYLE} href={USAGE_URL}")
 
 
 if __name__ == "__main__":

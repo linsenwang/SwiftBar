@@ -93,10 +93,72 @@ class Weather(Isolated):
 
     def test_first_hour_and_no_wind(self):
         lines = caiyun.render(self.data, self.now.timestamp())
-        self.assertIn("11 11.0°", lines)
+        self.assertIn("11      11.0°", lines)
         self.assertNotIn("---\n---", lines)
         self.assertEqual(caiyun.apparent_temperature(5, 0.65, 0), 5)
         self.assertLess(caiyun.apparent_temperature(5, 0.65, 4), 5)
+
+    def test_equal_weather_gaps(self):
+        result = self.data["result"]
+        result["hourly"]["precipitation"] = [{"datetime": "2026-12-16 11:00", "value": 1}]
+        result["daily"] = {"temperature": [{"date": "2026-12-16", "min": 12, "max": 22}]}
+        rows = [line.split(" |")[0] for line in caiyun.render(self.data, self.now.timestamp()).splitlines()]
+        self.assertIn("11      11.0°      1.0mm", rows)
+        self.assertIn("今天   12-16   12° ~ 22°", rows)
+        self.assertEqual(caiyun.temperature_row("室外", 20.9, 21.6), "室外  20.9°  体感  21.6°")
+
+    def test_left_aligned_weather_summary(self):
+        summary = "未来两小时不会下雨，放心出门"
+        self.data["result"]["forecast_keypoint"] = summary
+        menu = caiyun.render(self.data, self.now.timestamp())
+        rows = menu.split("\n---\n")[2].splitlines()
+        self.assertEqual([row.split(" |")[0] for row in rows], summary.split("，"))
+        inset = caiyun.inset_main_menu("Title\n" + "\n".join(rows))
+        self.assertEqual([row.split("|")[0] for row in inset.splitlines()[1:]],
+                         ["\u2003\u2003" + part for part in summary.split("，")])
+
+    def test_weather_inset_only_on_main_rows(self):
+        icon = caiyun.menu_line("14      21.5°      22.1°", False, symbol="cloud.sun.fill")
+        rows = [
+            "20 | sfimage=cloud.sun.fill sfconfig=abc", "---", icon + " tooltip='Rain'",
+            "-- " + icon, " | image=chart refresh=true", "刷新 | refresh=true",
+        ]
+        menu = "\n".join(rows)
+        with patch.object(caiyun, "rain_renderer", return_value="renderer"), patch.object(
+            subprocess, "run", return_value=Mock(stdout=b'{"cloud.sun.fill":"iVBORtest"}')
+        ) as draw:
+            result = caiyun.inset_main_menu(menu).splitlines()
+            self.assertEqual(result[:2], rows[:2])
+            self.assertEqual(result[3:5], rows[3:5])
+            self.assertIn(" image=iVBORtest refresh=true tooltip='Rain'", result[2])
+            self.assertNotIn("sfimage=", result[2])
+            self.assertEqual(result[-1], f"\u2003\u2003刷新| {caiyun.SWIFTBAR_STYLE} refresh=true trim=false")
+            draw.side_effect = OSError()
+            self.assertEqual(caiyun.inset_main_menu(menu), menu)
+
+    def test_swiftbar_weather_columns(self):
+        def cells(text):
+            return sum(2 if "\u4e00" <= c <= "\u9fff" else 1 for c in text)
+
+        result = self.data["result"]
+        result["realtime"].update(temperature=-11.7, apparent_temperature=-15.1)
+        stamps = ["2026-12-16 " + hour for hour in ("10:00", "11:00", "12:30")]
+        result["hourly"] = {
+            "temperature": [{"datetime": t, "value": v} for t, v in zip(stamps, (-1.0, 9.9, 11.2))],
+            "skycon": [{"datetime": t, "value": sky} for t, sky in zip(stamps, ("CLEAR_DAY", "PARTLY_CLOUDY_DAY", "RAIN"))],
+            "precipitation": [{"datetime": stamps[-1], "value": 10.2}],
+        }
+        result["daily"] = {"temperature": [{"date": "2026-12-16", "min": -11, "max": 8}]}
+        menu = caiyun.render(self.data, self.now.timestamp())
+        rows = [line.split(" |")[0] for line in menu.splitlines()[1:] if "sfimage=" in line]
+        self.assertEqual(len(rows), 7)
+        for row in rows:
+            self.assertEqual(cells(row), 24, row)
+        self.assertEqual(cells(rows[1].split("°")[0]) + 1, 11)
+        for row in rows[3:6]:
+            self.assertEqual(cells(row.split("°")[0]) + 1, 13, row)
+        self.assertTrue(rows[5].endswith("10.2mm"))
+        self.assertEqual(cells(rows[-1].split("°")[0]) + 1, 18)
 
     def test_hourly_submenus_by_date(self):
         result = self.data["result"]
@@ -115,16 +177,16 @@ class Weather(Isolated):
                 sections = menu.split("\n---\n")
                 preview = sections[-3].splitlines()
                 self.assertEqual(len(preview), 13)  # 12 小时，另有一行日落
-                suffix = "点" if argos else ""
+                suffix = "点" if argos else "     "
                 self.assertIn(f"21{suffix} 11.0°", preview[-1])
                 days = sections[-2].splitlines()
-                self.assertIn("今天 12-16", days[0])
+                self.assertIn("今天 12-16" if argos else "今天   12-16", days[0])
                 self.assertIn(f"22{suffix} 12.0°", days[1])
                 self.assertIn(f"23{suffix} 13.0°", days[2])
-                self.assertIn("明天 12-17", days[3])
+                self.assertIn("明天 12-17" if argos else "明天   12-17", days[3])
                 self.assertIn(f"00{suffix} 14.0°", days[4])
-                self.assertIn("日落 17:35", days[22])
-                self.assertIn("周五 12-18", days[-2])
+                self.assertIn("日落 17:35" if argos else "日落               17:35", days[22])
+                self.assertIn("周五 12-18" if argos else "周五   12-18", days[-2])
                 self.assertIn(f"00{suffix} 38.0°", days[-1])
                 children = [row for row in days if row.startswith("-- ")]
                 self.assertEqual(len(children), 28)
@@ -153,7 +215,7 @@ class Weather(Isolated):
                     self.assertNotIn("更多", menu)
                 else:
                     self.assertEqual(days[7].split(" |")[0], "更多")
-                    self.assertIn("12-23 2°~7°", days[8])
+                    self.assertIn("12-23    2° ~  7°", days[8])
                     self.assertTrue(all(line.startswith("-- ") for line in days[8:]))
 
     def test_partial_day_icon_uses_nearest_hour_to_noon(self):
@@ -169,8 +231,8 @@ class Weather(Isolated):
             {"datetime": "2026-12-17 12:00", "value": None},
         ]
         menu = caiyun.render(self.data, self.now.timestamp())
-        self.assertIn(":sun.max.fill: 明天 12-17 |", menu)
-        self.assertIn("-- :moon.fill: 00 14.0° |", menu)
+        self.assertRegex(menu, r"明天   12-17 \| .*sfimage=sun.max.fill ")
+        self.assertRegex(menu, r"-- 00      14.0° \| .*sfimage=moon.fill ")
         self.assertNotIn("00:00", menu)
 
     def test_partial_day_rain_priority(self):
@@ -207,21 +269,21 @@ class Weather(Isolated):
         ]
         menu = caiyun.render(self.data, now.timestamp())
         preview, days = menu.split("\n---\n")[-3:-1]
-        self.assertIn("00 2.0°", preview)
+        self.assertIn("00       2.0°", preview)
         self.assertNotIn("明天", preview)
         self.assertNotIn("12-17", preview)
-        self.assertIn("明天 12-17", days)
-        self.assertIn("10 12.0°", days)
-        self.assertNotIn("09 11.0°", days)
+        self.assertIn("明天   12-17", days)
+        self.assertIn("10      12.0°", days)
+        self.assertNotIn("09      11.0°", days)
 
     def test_indoor_mean_before_apparent(self):
         with patch.object(subprocess, "run", return_value=Mock(stdout=b"[[18,40],[22,60],[26,80]]")):
             indoor = caiyun.indoor_summary()
         menu = caiyun.render(self.data, self.now.timestamp(), cached=True, indoor=indoor)
         lines = [line.split(" |")[0] for line in menu.splitlines()]
-        start = lines.index(":thermometer.medium: 室外 5.0°")
+        start = lines.index("室外   5.0°")
         self.assertEqual(lines[start + 1:start + 5], [
-            "相对湿度 65%", "---", ":house.fill: 室内 22.0° 体感 23.3°", "相对湿度 60%",
+            "相对湿度             65%", "---", "室内  22.0°  体感  23.3°", "相对湿度             60%",
         ])
         self.assertIn("缓存于", menu)
 
@@ -230,10 +292,10 @@ class Weather(Isolated):
             indoor = caiyun.indoor_summary()
         menu = caiyun.render(self.data, self.now.timestamp(), indoor=indoor)
         self.assertIn("室内温湿度获取失败", menu)
-        self.assertIn("11 11.0°", menu)
+        self.assertIn("11      11.0°", menu)
         with patch.object(subprocess, "run", return_value=Mock(stdout=b"[]")):
             menu = caiyun.render(self.data, self.now.timestamp(), indoor=caiyun.indoor_summary())
-            self.assertIn(":house.fill: 室内暂无有效读数", menu)
+            self.assertRegex(menu, r"室内暂无有效读数 .*sfimage=house.fill ")
 
     def test_indoor_device_pairs(self):
         entities = []
@@ -348,7 +410,7 @@ class Weather(Isolated):
                 header, body = caiyun.render(self.data, now.timestamp()).split("\n", 1)
                 self.assertIn(f"sfimage=cloud.{expected}.fill", body)
                 self.assertIn(":sun.max.fill:" if expected == "sun" else ":moon.fill:", header)
-                self.assertEqual("日落 17:26" in body, (hour, minute) <= (17, 26))
+                self.assertEqual("日落               17:26" in body, (hour, minute) <= (17, 26))
 
     def test_sunrise_boundary_and_missing_data(self):
         times = caiyun.sun_times({"astro": [
@@ -386,11 +448,10 @@ class Weather(Isolated):
             "precipitation": [{"date": d, "avg": 0.0677} for d in dates],
         }
         menu = caiyun.render(self.data, self.now.timestamp())
-        self.assertIn(":cloud.drizzle.fill: 现在 ", menu)
-        self.assertIn("-- :cloud.drizzle.fill: 22 ", menu)
-        self.assertIn(":cloud.drizzle.fill: 今天 12-16 ", menu)
-        self.assertIn("-- :cloud.drizzle.fill: 周三 12-23 ", menu)
-        self.assertNotIn(":cloud.rain.fill:", menu)
+        for prefix in ("现在 ", "-- 22 ", "今天   12-16 ", "-- 周三   12-23 "):
+            line = next(row for row in menu.splitlines() if row.startswith(prefix))
+            self.assertIn("sfimage=cloud.drizzle.fill ", line)
+        self.assertNotIn("sfimage=cloud.rain.fill ", menu)
 
     def test_forecast_symbols(self):
         result = self.data["result"]
@@ -402,16 +463,18 @@ class Weather(Isolated):
         }
         menu = caiyun.render(self.data, self.now.timestamp())
         argos = caiyun.render(self.data, self.now.timestamp(), argos=True)
-        cloudy = next(row for row in menu.splitlines() if row.startswith("11 11.0° |"))
-        self.assertIn(":cloud.rain.fill: 今天 12-16 1°~8° |", menu)
+        cloudy = next(row for row in menu.splitlines() if row.startswith("11      11.0° |"))
+        self.assertIn("今天   12-16    1° ~  8° |", menu)
         self.assertIn("sfimage=cloud.sun.fill sfconfig=", cloudy)
         self.assertIn("⛅ 11点", argos)
         for symbol, emoji, text in [
             ("sunset.fill", "🌇", "日落 11:35"),
             ("cloud.rain.fill", "💦", "今天 12-16"),
         ]:
-            line = next(row for row in menu.splitlines() if row.startswith(f":{symbol}: {text}"))
-            self.assertIn("sfcolor=" + caiyun.SF_COLORS[symbol], line)
+            line = next(row for row in menu.splitlines() if f"sfimage={symbol} " in row)
+            self.assertTrue(" ".join(line.split()).startswith(text))
+            config = json.loads(base64.b64decode(line.split("sfconfig=")[1].split()[0]))
+            self.assertIn(config["colors"][0], caiyun.SF_COLORS[symbol].split(","))
             self.assertIn(f"{emoji} {text}", argos)
         self.assertNotIn("sfcolor=", argos)
 
@@ -453,7 +516,7 @@ class Weather(Isolated):
         self.assertTrue(argos.startswith('<span foreground="#EBAF00">10:30</span> ☀️晴 5.0°C'))
         self.assertNotIn("sfcolor=", argos)
         self.assertIn("image=iVBOR", menu)
-        self.assertNotIn("image=", caiyun.render(self.data, self.now.timestamp(), cached=True))
+        self.assertNotIn(" image=", caiyun.render(self.data, self.now.timestamp(), cached=True))
 
     def test_realtime_rain_radar_intensity(self):
         rt = self.data["result"]["realtime"]
@@ -522,10 +585,10 @@ class Weather(Isolated):
         with patch.object(caiyun, "render_rain_chart", return_value="chart"):
             menu = caiyun.render(self.data, now.timestamp())
         self.assertIn("22:15–00:10 预计累计降水 6.2 mm，峰值 30.0 mm/h", menu)
-        self.assertIn("现在 12.0° 5.0mm", menu)
+        self.assertIn("现在    12.0°      5.0mm", menu)
         self.assertIn("22:15–23:00 预计累计降水 5.0 mm", menu)
-        self.assertIn("23 12.0° 0.7mm", menu)
-        self.assertIn("00 12.0° 0.2mm", menu)
+        self.assertIn("23      12.0°      0.7mm", menu)
+        self.assertIn("00      12.0°      0.2mm", menu)
         self.assertIn("00:00–01:00 预计累计降水 0.2 mm", menu)
 
     def test_minute_totals_require_valid_metric_data(self):
@@ -536,17 +599,17 @@ class Weather(Isolated):
         self.data["unit"] = "metric:v2"
         now = self.now.timestamp()
         dry = caiyun.render(self.data, now)
-        self.assertNotIn("11 11.0° 1.0mm", dry)
+        self.assertNotIn("11      11.0°      1.0mm", dry)
         self.assertNotIn(" image=", dry.splitlines()[0])
         for invalid in (None, -1, float("nan")):
             with self.subTest(invalid=invalid):
                 rates[45] = invalid
-                self.assertIn("11 11.0° 1.0mm", caiyun.render(self.data, now))
+                self.assertIn("11      11.0°      1.0mm", caiyun.render(self.data, now))
         rates[45] = 0
-        self.assertIn("11 11.0° 1.0mm", caiyun.render(self.data, now, cached=True))
-        self.assertIn("11 11.0° 1.0mm", caiyun.render(self.data, now + 1801))
+        self.assertIn("11      11.0°      1.0mm", caiyun.render(self.data, now, cached=True))
+        self.assertIn("11      11.0°      1.0mm", caiyun.render(self.data, now + 1801))
         self.data["unit"] = "metric"
-        self.assertIn("11 11.0° 1.0mm", caiyun.render(self.data, now))
+        self.assertIn("11      11.0°      1.0mm", caiyun.render(self.data, now))
 
     def test_native_rain_chart_fallback(self):
         self.data["unit"] = "metric:v2"
@@ -556,7 +619,7 @@ class Weather(Isolated):
         ):
             menu = caiyun.render(self.data, self.now.timestamp())
         self.assertIn(" | image=iVBOR", menu)
-        self.assertIn("11 11.0°", menu)
+        self.assertIn("11      11.0°", menu)
 
     def test_chart_image_order_for_swiftbar_211(self):
         cache = bar.plugin_dir("cache")
@@ -617,7 +680,7 @@ class Weather(Isolated):
             ),
             patch.object(time, "time", return_value=self.now.timestamp()),
         ):
-            self.assertIn("11 11.0°", output(caiyun.main))
+            self.assertIn("11      11.0°", output(caiyun.main))
             self.assertIn("缓存于", output(caiyun.main))
             os.environ["CAIYUN_LNG"] = "30"
             self.assertIn("获取天气失败", output(caiyun.main))
@@ -651,8 +714,8 @@ class Codex(Isolated):
         data = self.sample(10080, 100)
         data["rateLimits"]["secondary"] = self.sample(300)["rateLimits"]["primary"]
         saved = {"windows": self.m.parse_windows(data)}
-        self.assertNotIn("H 剩余", output(self.m.render, saved, 0))
-        self.assertIn("待更新", output(self.m.render, saved, 400000))
+        self.assertNotIn("\nH ", output(self.m.render, saved, 0))
+        self.assertIn("Updating", output(self.m.render, saved, 400000))
 
     @patch.dict(os.environ, SWIFTBAR="1")
     def test_quota_chart(self):
@@ -665,14 +728,14 @@ class Codex(Isolated):
         self.assertNotIn("<text", svg)
         self.assertIn('width="30.00"', svg)
         self.assertIn('d="M26.00 ', svg)
-        self.assertIn("W 距重置  3D 12H +10%", menu)
+        self.assertIn("\n3D 12H           +10% |", menu)
 
         windows["10080"] = {"used": 48, "reset": 7 * 86400 / 4}
         menu = output(self.m.render, saved, 0)
         self.assertTrue(menu.startswith(" |"))
         self.assertIn("-27%", menu)
         windows["300"] = {"used": 0, "reset": None}
-        header = output(self.m.render, saved, 0, "离线").splitlines()[0]
+        header = output(self.m.render, saved, 0, "Offline").splitlines()[0]
         self.assertTrue(header.startswith("· |"))
         svg = base64.b64decode(header.split(" templateImage=")[1]).decode()
         self.assertIn("Sarasa Mono SC", svg)
@@ -684,9 +747,31 @@ class Codex(Isolated):
 
         windows["10080"] = {"used": 100, "reset": 302400}
         self.assertTrue(output(self.m.render, saved, 0).startswith("W 3D 12H |"))
-        self.assertTrue(output(self.m.render, saved, 400000).startswith("W 待更新 "))
+        self.assertTrue(output(self.m.render, saved, 400000).startswith("W Updating "))
         del windows["300"]
         self.assertTrue(output(self.m.render, saved, 0).startswith("3D 12H |"))
+
+    @patch.dict(os.environ, SWIFTBAR="1")
+    def test_compact_codex_menu(self):
+        m = self.m
+        now = 10000
+        saved = {"windows": {"10080": {"used": 7, "reset": now + 507240}}, "history": [[0, 2], [now, 7]]}
+        forecast = ("Reset by", "01-01 16:00")
+        with (
+            patch.object(m, "read_usage", return_value=saved),
+            patch.object(m.codex_resets, "menu", return_value=(None, forecast, "")),
+            patch.object(time, "time", return_value=now),
+        ):
+            lines = output(m.main).splitlines()[1:]
+        self.assertEqual(
+            [line.split(" |")[0] for line in lines],
+            ["---", "W               93.0%", "5D 20H 54M        -9%", "Daily           15.8%",
+             "---", "Reset by  01-01 16:00", "---", "Codex Resets", "Usage"],
+        )
+        self.assertIn("tooltip='Used ", lines[3])
+        self.assertIn("refresh=true", lines[1])
+        self.assertIn("href=" + m.codex_resets.SITE, lines[-2])
+        self.assertIn("href=" + m.USAGE_URL, lines[-1])
 
     @patch.dict(os.environ, SWIFTBAR="1")
     def test_usage_title_alignment(self):
@@ -702,19 +787,110 @@ class Codex(Isolated):
 
     def test_trend_and_reset(self):
         self.assertEqual(self.m.trend([[0, 1], [60, 2]], 98, 1000), [])
-        self.assertIn("预计提前", " ".join(self.m.trend([[0, 10], [86400, 80]], 20, 86400)))
-        self.assertIn("可用至", " ".join(self.m.trend([[0, 10], [86400, 20]], 80, 86400)))
+        self.assertIn("early", " ".join(self.m.trend([[0, 10], [86400, 80]], 20, 86400)))
+        self.assertIn("until reset", " ".join(self.m.trend([[0, 10], [86400, 20]], 80, 86400)))
         old = {"windows": {"10080": {"used": 55, "reset": 345600}}, "history": [[0, 55]]}
         self.assertEqual(self.m.history_for(old, {"used": 60, "reset": 432000}, 86400), [[86400, 60]])
 
     def test_cache(self):
         with (
+            patch.object(self.m.codex_resets, "fetch", side_effect=TimeoutError),
             patch.object(self.m, "fetch_usage", side_effect=[self.sample(10080), TimeoutError()]),
             patch.object(time, "time", return_value=2000),
         ):
-            self.assertIn("W 60%", output(self.m.main))
-            self.assertIn("缓存于", output(self.m.main))
+            menu = output(self.m.main)
+            self.assertIn("W 60%", menu)
+            self.assertIn("Codex Resets · Unavailable", menu)
+            self.assertIn("Cached at", output(self.m.main))
         self.assertNotIn("rateLimits", self.m.CACHE.read_text())
+
+    def test_public_reset_countdown(self):
+        resets = self.m.codex_resets
+        hour = 3600
+        for seconds, text, color in (
+            (28 * hour, "28", resets.BLUE),
+            (12 * hour + 1, "13", resets.BLUE),
+            (12 * hour, "12", caiyun.RAIN_TIME_COLOR),
+            (3 * hour + 60, "4", resets.YELLOW),
+            (3 * hour, "3", resets.RED),
+            (30, "1", resets.RED),
+            (0, "Pending", resets.RED),
+            (-1, "Pending", resets.RED),
+        ):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(resets.countdown(seconds), (text, color))
+
+    @patch.dict(os.environ, SWIFTBAR="1")
+    def test_reset_colors_quota_bars(self):
+        m = self.m
+        saved = {"windows": m.parse_windows(self.sample(10080))}
+        self.assertIn(" templateImage=", output(m.render, saved, 0))
+        saved["windows"]["300"] = {"used": 0, "reset": None}
+        for hours in (24, 12, 3):
+            indicator = m.codex_resets.countdown(hours * 3600)
+            header = output(m.render, saved, 0, "", indicator).splitlines()[0]
+            self.assertEqual(header.split(" |")[0], str(hours))
+            self.assertIn(f" color={indicator[1]} ", header)
+            self.assertNotIn("sfcolor", header)
+            self.assertNotIn("templateImage", header)
+            light, dark = header.split(" image=")[1].split(",")
+            colors = indicator[1].split(",")
+            for encoded, color, ink in [(light, colors[0], "black"), (dark, colors[-1], "white")]:
+                svg = base64.b64decode(encoded).decode()
+                self.assertIn(f'fill="{color}"', svg)
+                self.assertIn(f'<text fill="{ink}"', svg)
+                self.assertIn(f'stroke="{color}"', svg)
+                self.assertIn(f'stroke="{ink}" opacity=".4"', svg)
+                self.assertEqual(svg.count('width="50"'), 2)
+                self.assertIn('width="30.00"', svg)
+
+        # When usage trails elapsed time, the tick matches the fill exactly.
+        svg = base64.b64decode(m.quota_image([("W", 7, 0.16)], "#0071D9")).decode()
+        self.assertIn('stroke="#0071D9"', svg)
+        self.assertNotIn('stroke="black"', svg)
+
+    @patch.dict(os.environ, SWIFTBAR="1")
+    def test_public_reset_lifecycle(self):
+        m = self.m
+        when = "2027-01-01T08:00:00.000Z"
+        deadline = datetime(2027, 1, 1, 8, tzinfo=timezone.utc).timestamp()
+        plan = {"reset_type": "regular", "scheduled_for": when}
+        confirmed = {"reset_type": "regular", "announced_at": when}
+
+        def response(latest=None, scheduled=None):
+            data = {"latest_reset": latest, "scheduled_reset": scheduled}
+            return io.BytesIO(json.dumps({"data": data}).encode())
+
+        responses = [
+            response(scheduled=plan), TimeoutError(), response(scheduled=plan),
+            response(latest=confirmed), response(latest=confirmed),
+            response(scheduled={"reset_type": "banked", "scheduled_for": None}),
+        ]
+        with (
+            patch("urllib.request.urlopen", side_effect=responses),
+            patch.object(m, "fetch_usage", side_effect=TimeoutError),
+            patch.object(time, "time", return_value=deadline - 24 * 3600) as clock,
+        ):
+            upcoming = output(m.main)
+            self.assertIn("Codex ? 24 |", upcoming)
+            self.assertIn(" color=" + m.codex_resets.BLUE, upcoming)
+            self.assertIn("Reset by  " + time.strftime("%m-%d %H:%M", time.localtime(deadline)), upcoming)
+            clock.return_value = deadline - 8 * 3600
+            offline = output(m.main)
+            self.assertIn("Cached at", offline)
+            self.assertIn("Codex ? 8 |", offline)
+            self.assertIn(" color=" + caiyun.RAIN_TIME_COLOR, offline)
+            clock.return_value = deadline
+            self.assertIn("Codex ? Pending |", output(m.main))
+            done = output(m.main)
+            self.assertIn("Codex ? Reset |", done)
+            self.assertIn(" color=" + m.codex_resets.BLUE, done)
+            self.assertNotIn("Latest reset", done)
+            self.assertNotIn("---\n---", done)
+            self.assertNotIn("Refresh now", done)
+            clock.return_value += 3600
+            self.assertIn("Codex ? |", output(m.main))
+            self.assertIn("Banked            TBD", output(m.main))
 
     def test_close_server(self):
         server = Mock()
