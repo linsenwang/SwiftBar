@@ -34,7 +34,7 @@ struct RainChart: View {
     }
 
     private func timeLabel(_ offset: Int) -> String {
-        if offset == 0 { return "现在" }
+        if offset == 0 { return "Now" }
         let clock = (forecast.startMinute + offset) % 1440
         return String(format: "%02d:%02d", clock / 60, clock % 60)
     }
@@ -50,9 +50,9 @@ struct RainChart: View {
             ForEach(0...count, id: \.self) { i in
                 // 最后一个值覆盖最后一分钟，横轴末端对应完整的预报时段。
                 let value = values[min(i, count - 1)]
-                AreaMark(x: .value("分钟", Double(i)), y: .value("降水强度", value))
+                AreaMark(x: .value("Minute", Double(i)), y: .value("Precipitation rate", value))
                     .foregroundStyle(fill).alignsMarkStylesWithPlotArea()
-                LineMark(x: .value("分钟", Double(i)), y: .value("降水强度", value))
+                LineMark(x: .value("Minute", Double(i)), y: .value("Precipitation rate", value))
                     .foregroundStyle(stroke).alignsMarkStylesWithPlotArea()
                     .lineStyle(StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
             }

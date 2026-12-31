@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unicodedata
 import urllib.parse
@@ -32,23 +33,23 @@ LOG_INTERVAL_MINUTES = 30
 # Argos 用的 emoji、SwiftBar 用的 SF Symbol、天气描述
 UNKNOWN_SKY = ("🌡️", "thermometer.medium", "")
 SKYCON_MAP = {
-    "CLEAR_DAY": ("☀️", "sun.max.fill", "晴"),
-    "CLEAR_NIGHT": ("🌙", "moon.fill", "晴"),
-    "PARTLY_CLOUDY_DAY": ("⛅", "cloud.sun.fill", "多云"),
-    "PARTLY_CLOUDY_NIGHT": ("🌤️", "cloud.moon.fill", "多云"),
-    "CLOUDY": ("☁️", "cloud.fill", "阴"),
-    "LIGHT_RAIN": ("💧", "cloud.drizzle.fill", "小雨"),
-    "MODERATE_RAIN": ("💦", "cloud.rain.fill", "中雨"),
-    "HEAVY_RAIN": ("🌧️", "cloud.heavyrain.fill", "大雨"),
-    "STORM_RAIN": ("⛈️", "cloud.heavyrain.fill", "暴雨"),
-    "LIGHT_SNOW": ("🌨️", "cloud.snow.fill", "小雪"),
-    "MODERATE_SNOW": ("🌨️", "cloud.snow.fill", "中雪"),
-    "HEAVY_SNOW": ("🌨️", "cloud.snow.fill", "大雪"),
-    "STORM_SNOW": ("❄️", "snowflake", "暴雪"),
-    "WIND": ("💨", "wind", "大风"),
-    "FOG": ("🌫️", "cloud.fog.fill", "雾"),
-    "HAZE": ("😷", "sun.haze.fill", "霾"),
-    "RAIN": ("🌧️", "cloud.drizzle.fill", "雨"),
+    "CLEAR_DAY": ("☀️", "sun.max.fill", "Clear"),
+    "CLEAR_NIGHT": ("🌙", "moon.fill", "Clear"),
+    "PARTLY_CLOUDY_DAY": ("⛅", "cloud.sun.fill", "Partly cloudy"),
+    "PARTLY_CLOUDY_NIGHT": ("🌤️", "cloud.moon.fill", "Partly cloudy"),
+    "CLOUDY": ("☁️", "cloud.fill", "Cloudy"),
+    "LIGHT_RAIN": ("💧", "cloud.drizzle.fill", "Light rain"),
+    "MODERATE_RAIN": ("💦", "cloud.rain.fill", "Moderate rain"),
+    "HEAVY_RAIN": ("🌧️", "cloud.heavyrain.fill", "Heavy rain"),
+    "STORM_RAIN": ("⛈️", "cloud.heavyrain.fill", "Torrential rain"),
+    "LIGHT_SNOW": ("🌨️", "cloud.snow.fill", "Light snow"),
+    "MODERATE_SNOW": ("🌨️", "cloud.snow.fill", "Moderate snow"),
+    "HEAVY_SNOW": ("🌨️", "cloud.snow.fill", "Heavy snow"),
+    "STORM_SNOW": ("❄️", "snowflake", "Snowstorm"),
+    "WIND": ("💨", "wind", "Windy"),
+    "FOG": ("🌫️", "cloud.fog.fill", "Fog"),
+    "HAZE": ("😷", "sun.haze.fill", "Haze"),
+    "RAIN": ("🌧️", "cloud.drizzle.fill", "Rain"),
 }
 
 # SwiftBar 的 sfcolor 依次指定浅色、深色外观下的图标颜色。
@@ -170,7 +171,7 @@ def native_rain_chart(values, start):
     )
     images = result.stdout.decode("ascii").strip()
     if not re.fullmatch(r"iVBOR[A-Za-z0-9+/=]+,iVBOR[A-Za-z0-9+/=]+", images):
-        raise ValueError("无效的降雨图")
+        raise ValueError("Invalid rain chart")
     # SwiftBar 2.1.1 的下拉菜单在浅色外观下取第二张图，深色取第一张。
     if os.getenv("SWIFTBAR_VERSION") == "2.1.1":
         light, dark = images.split(",")
@@ -356,7 +357,7 @@ def configuration(argos=False):
         or not -180 <= float(values["lng"]) <= 180
         or not -90 <= float(values["lat"]) <= 90
     ):
-        raise ValueError("彩云配置无效")
+        raise ValueError("Invalid Caiyun configuration")
     return values
 
 
@@ -365,7 +366,7 @@ def fetch_weather(config):
     coords = f"{config['lng']},{config['lat']}"
     url = (
         f"https://api.caiyunapp.com/v2/{token}/{coords}/weather.jsonp"
-        f"?unit=metric:v2&hourlysteps=120&dailysteps=15&random={random.random()}"
+        f"?lang=en_US&unit=metric:v2&hourlysteps=120&dailysteps=15&random={random.random()}"
     )
     req = urllib.request.Request(
         url,
@@ -410,14 +411,14 @@ def indoor_summary():
         )
         pairs = json.loads(result.stdout)
         if not pairs:
-            return ["室内暂无有效读数"]
+            return ["No indoor readings"]
         count = len(pairs)
         temp = sum(t for t, h in pairs) / count
         humidity = sum(h for t, h in pairs) / count / 100
         apparent = apparent_temperature(temp, humidity, 0)
-        return [temperature_row("室内", temp, apparent), aligned("相对湿度", f"{humidity:.0%}")]
+        return [temperature_row("In", temp, apparent), aligned("Humidity", f"{humidity:.0%}")]
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, OverflowError):
-        return ["室内温湿度获取失败"]
+        return ["Indoor data unavailable"]
 
 
 def rows(section, name):
@@ -571,7 +572,7 @@ def cloudy_rain_image(stamp, symbol):
     )
     image = result.stdout.decode("ascii").strip()
     if not re.fullmatch(r"iVBOR[A-Za-z0-9+/=]+", image):
-        raise ValueError("无效的降雨标题图")
+        raise ValueError("Invalid weather title image")
     return image
 
 
@@ -600,11 +601,11 @@ def aligned(left, right, end=24, *, argos=False):
 
 
 def temperature_row(name, temp, apparent, unit="°", *, argos=False):
-    # 两组读数各占 11 格，中间空两格。
-    text = aligned(name, f"{temp:.1f}{unit}", 11, argos=argos)
+    # 体感标签比 Out 长两格，为两组读数分别预留 10 和 12 格。
+    text = aligned(name, f"{temp:.1f}{unit}", 10, argos=argos)
     if apparent is not None:
         gap = " " if argos else "  "
-        text += gap + aligned("体感", f"{apparent:.1f}{unit}", 11, argos=argos)
+        text += gap + aligned("Feels", f"{apparent:.1f}{unit}", 12, argos=argos)
     return text
 
 
@@ -641,8 +642,8 @@ def hourly_sections(hourly, times, now, argos, minute_rain):
         value = number(t.get("value"))
         if not when or when < start or value is None:
             continue
-        hour_format = "%H点" if argos else "%H"
-        stamp = "现在" if when == start else when.strftime("%H:%M" if when.minute else hour_format)
+        hour_format = "%H:00" if argos else "%H"
+        stamp = "Now" if when == start else when.strftime("%H:%M" if when.minute else hour_format)
         if preview_count < 12:
             target = preview
             preview_count += 1
@@ -670,18 +671,19 @@ def hourly_sections(hourly, times, now, argos, minute_rain):
         if not argos and rain >= RAIN_THRESHOLD:
             begin = now if when == start and when in minute_rain else when
             end = when + timedelta(hours=1)
-            line += f" tooltip='{begin:%H:%M}–{end:%H:%M} 预计累计降水 {rain:.1f} mm'"
+            line += f" tooltip='{begin:%H:%M}–{end:%H:%M} · Rainfall {rain:.1f} mm'"
         target.append(line)
         _, sunset = times.get(when.date(), (None, None))
         if sunset and when <= sunset < when + timedelta(hours=1) and sunset >= now:
-            text = aligned("日落", f"{sunset:%H:%M}", argos=argos)
+            text = aligned("Sunset", f"{sunset:%H:%M}", argos=argos)
             target.append(menu_line(text, argos, "🌇", "sunset.fill"))
     return preview, by_date
 
 
 def day_label(date, today, argos=False):
     offset = (date - today).days
-    day = ("今天", "明天")[offset] if offset in (0, 1) else "周" + "一二三四五六日"[date.weekday()]
+    weekdays = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    day = ("Today", "Tmrw")[offset] if offset in (0, 1) else weekdays[date.weekday()]
     return aligned(day, f"{date:%m-%d}", 12, argos=argos)
 
 
@@ -740,7 +742,7 @@ def daily_lines(daily, today, argos, hours_by_date, hourly):
     # 120 小时可能跨六个日期，末日未必有整日预报。
     for i, date in enumerate(sorted(summaries.keys() | hours_by_date.keys())):
         if i == 7:
-            yield menu_line("更多", argos)
+            yield menu_line("More", argos)
         prefix = "--" if i >= 7 else ""
         summary = summaries.get(date)
         if not summary:
@@ -752,16 +754,30 @@ def daily_lines(daily, today, argos, hours_by_date, hourly):
             yield prefix + "-- " + line
 
 
+def forecast_summary(raw, condition):
+    """Keep longer English summaries within the width of the weather menu."""
+    text = label(raw)
+    if re.search(r"[\u3400-\u9fff]", text):
+        # The service can return a localized keypoint even when en_US is requested.
+        if "未来两小时不会下雨" in text and "放心出门" in text:
+            return ["No rain for the next 2h", "Enjoy the outdoors"]
+        return [condition] if condition else []
+    text = text.replace("Over the next two hours, no rain is expected.", "No rain for the next 2h.")
+    text = text.replace("Enjoy the outdoors without any weather concerns", "Enjoy the outdoors")
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    return [line for sentence in sentences for line in textwrap.wrap(sentence.rstrip("."), width=26)]
+
+
 def render(data, now_ts, argos=False, cached=False, indoor=None):
     """Construct the whole menu before replacing a known-good cache."""
     if data.get("status") != "ok":
-        raise ValueError("无天气数据")
+        raise ValueError("Weather unavailable")
     result = data.get("result") or {}
     rt = result.get("realtime") or {}
     temp = number(rt.get("temperature"))
     ts = number(data.get("server_time"))
     if temp is None or not ts or ts > now_ts + 600:
-        raise ValueError("无有效实况或更新时间")
+        raise ValueError("Invalid observation or timestamp")
     tz = timezone(timedelta(seconds=number(data.get("tzshift"), 28800)))
     now = datetime.fromtimestamp(now_ts, tz).replace(tzinfo=None)
     updated = datetime.fromtimestamp(ts, tz).replace(tzinfo=None)
@@ -786,7 +802,7 @@ def render(data, now_ts, argos=False, cached=False, indoor=None):
     rain_stamp = rain.strftime("%H:%M") if rain else None
     emoji, symbol, desc = SKYCON_MAP.get(sky, UNKNOWN_SKY)
     if argos:
-        title, title_style = f"{emoji}{desc} {temp:.1f}°C", "size=10"
+        title, title_style = f"{emoji} {desc} {temp:.1f}°C", "size=10"
         if rain_stamp:
             title = f'<span foreground="{RAIN_TIME_COLOR}">{rain_stamp}</span> {title}'
     else:
@@ -804,20 +820,18 @@ def render(data, now_ts, argos=False, cached=False, indoor=None):
             lines.extend(items)
 
     stamp = updated.strftime("%m-%d %H:%M" if stale or updated.date() != now.date() else "%H:%M")
-    status = "获取失败，缓存于" if cached else "数据较旧，更新于" if stale else "更新于"
-    if stale and not argos:
-        status = "失败，缓存于" if cached else "过期，更新于"
+    status = "Cached" if cached else "Stale" if stale else "Updated"
     section([menu_line(aligned(status, stamp, argos=argos), argos, symbol="" if argos else "clock.fill")])
     if not stale and result.get("forecast_keypoint"):
-        summary = re.sub(r"呢|最近的|吧|~|哦|您|还是|把", "", str(result["forecast_keypoint"]))
-        section([menu_line(line, argos) for line in summary.split("，") if line.strip()])
+        summary = forecast_summary(result["forecast_keypoint"], desc)
+        section([menu_line(line, argos) for line in summary])
     unit = "°C" if argos and not indoor else "°"
     apparent = number(rt.get("apparent_temperature"))
-    current = temperature_row("室外" if indoor else "温度", temp, apparent, unit, argos=argos)
+    current = temperature_row("Out", temp, apparent, unit, argos=argos)
     details = [menu_line(current, argos, "🌡️", "thermometer.medium")]
     humidity = number(rt.get("humidity"))
     if humidity is not None:
-        text = aligned("相对湿度", f"{humidity:.0%}", argos=argos)
+        text = aligned("Humidity", f"{humidity:.0%}", argos=argos)
         details.append(menu_line(text, argos, symbol="" if argos else "humidity.fill"))
     section(details)
     section(indoor_lines(indoor, argos))
@@ -827,13 +841,13 @@ def render(data, now_ts, argos=False, cached=False, indoor=None):
         line = f" | image={chart} refresh=true"
         if chart_start and None not in rates:
             end = start + timedelta(minutes=len(values))
-            line += (f" tooltip='{start:%H:%M}–{end:%H:%M} 预计累计降水 {math.fsum(values) / 60:.1f} mm"
-                     f"，峰值 {max(values):.1f} mm/h'")
+            line += (f" tooltip='{start:%H:%M}–{end:%H:%M} · Rainfall {math.fsum(values) / 60:.1f} mm"
+                     f" · Peak {max(values):.1f} mm/h'")
         lines.extend(["---", line])
     preview, hours_by_date = hourly_sections(hourly, times, now, argos, minute_rain)
     section(preview)
     section(list(daily_lines(daily, now.date(), argos, hours_by_date, hourly)))
-    lines.extend(["---", "刷新 | refresh=true", "彩云天气 | href=https://www.caiyunapp.com/h5/"])
+    lines.extend(["---", "Refresh | refresh=true", "Caiyun Weather | href=https://www.caiyunapp.com/h5/"])
     return "\n".join(lines)
 
 
@@ -841,7 +855,7 @@ def main(argos=False, indoor=None):
     try:
         config = configuration(argos)
     except (TypeError, ValueError):
-        print("彩云 ? | refresh=true\n---\n请检查 ~/.config/swiftbar/caiyun.json 中的 token、lng 和 lat")
+        print("Weather ? | refresh=true\n---\nCheck token, lng and lat in ~/.config/swiftbar/caiyun.json")
         for line in indoor_lines(indoor, argos):
             print(line)
         return
@@ -857,7 +871,7 @@ def main(argos=False, indoor=None):
                 raise ValueError
             menu = render(saved["data"], time.time(), argos, cached=True, indoor=indoor)
         except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError):
-            menu = "彩云 ? | refresh=true\n---\n获取天气失败，点击重试 | refresh=true"
+            menu = "Weather ? | refresh=true\n---\nWeather unavailable · Click to retry | refresh=true"
             for line in indoor_lines(indoor, argos):
                 menu += f"\n{line}"
     else:

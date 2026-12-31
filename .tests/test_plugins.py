@@ -104,24 +104,38 @@ class Weather(Isolated):
         result["daily"] = {"temperature": [{"date": "2026-12-16", "min": 12, "max": 22}]}
         rows = [line.split(" |")[0] for line in caiyun.render(self.data, self.now.timestamp()).splitlines()]
         self.assertIn("11      11.0°      1.0mm", rows)
-        self.assertIn("今天   12-16   12° ~ 22°", rows)
-        self.assertEqual(caiyun.temperature_row("室外", 20.9, 21.6), "室外  20.9°  体感  21.6°")
+        self.assertIn("Today  12-16   12° ~ 22°", rows)
+        self.assertEqual(caiyun.temperature_row("Out", 20.9, 21.6), "Out  20.9°  Feels  21.6°")
 
     def test_left_aligned_weather_summary(self):
-        summary = "未来两小时不会下雨，放心出门"
+        summary = "Over the next two hours, no rain is expected. Enjoy the outdoors without any weather concerns"
+        expected = ["No rain for the next 2h", "Enjoy the outdoors"]
         self.data["result"]["forecast_keypoint"] = summary
         menu = caiyun.render(self.data, self.now.timestamp())
         rows = menu.split("\n---\n")[2].splitlines()
-        self.assertEqual([row.split(" |")[0] for row in rows], summary.split("，"))
+        self.assertEqual([row.split(" |")[0] for row in rows], expected)
         inset = caiyun.inset_main_menu("Title\n" + "\n".join(rows))
         self.assertEqual([row.split("|")[0] for row in inset.splitlines()[1:]],
-                         ["\u2003\u2003" + part for part in summary.split("，")])
+                         ["\u2003\u2003" + part for part in expected])
+
+    def test_english_forecast_and_fallback(self):
+        summary = "Light rain starting in 30 minutes and easing by early afternoon."
+        wrapped = caiyun.forecast_summary(summary, "Cloudy")
+        self.assertEqual(" ".join(wrapped), summary[:-1])
+        self.assertTrue(all(len(line) <= 26 for line in wrapped))
+        self.data["result"]["forecast_keypoint"] = "未来两小时不会下雨，放心出门"
+        for argos in (False, True):
+            menu = caiyun.render(self.data, self.now.timestamp(), argos=argos)
+            self.assertNotRegex(menu, r"[一-龥]")
+            self.assertIn("No rain for the next 2h", menu)
+            self.assertIn("Caiyun Weather | href=", menu)
+        self.assertEqual(caiyun.forecast_summary("多云", "Partly cloudy"), ["Partly cloudy"])
 
     def test_weather_inset_only_on_main_rows(self):
         icon = caiyun.menu_line("14      21.5°      22.1°", False, symbol="cloud.sun.fill")
         rows = [
             "20 | sfimage=cloud.sun.fill sfconfig=abc", "---", icon + " tooltip='Rain'",
-            "-- " + icon, " | image=chart refresh=true", "刷新 | refresh=true",
+            "-- " + icon, " | image=chart refresh=true", "Refresh | refresh=true",
         ]
         menu = "\n".join(rows)
         with patch.object(caiyun, "rain_renderer", return_value="renderer"), patch.object(
@@ -132,7 +146,7 @@ class Weather(Isolated):
             self.assertEqual(result[3:5], rows[3:5])
             self.assertIn(" image=iVBORtest refresh=true tooltip='Rain'", result[2])
             self.assertNotIn("sfimage=", result[2])
-            self.assertEqual(result[-1], f"\u2003\u2003刷新| {caiyun.SWIFTBAR_STYLE} refresh=true trim=false")
+            self.assertEqual(result[-1], f"\u2003\u2003Refresh| {caiyun.SWIFTBAR_STYLE} refresh=true trim=false")
             draw.side_effect = OSError()
             self.assertEqual(caiyun.inset_main_menu(menu), menu)
 
@@ -154,7 +168,7 @@ class Weather(Isolated):
         self.assertEqual(len(rows), 7)
         for row in rows:
             self.assertEqual(cells(row), 24, row)
-        self.assertEqual(cells(rows[1].split("°")[0]) + 1, 11)
+        self.assertEqual(cells(rows[1].split("°")[0]) + 1, 10)
         for row in rows[3:6]:
             self.assertEqual(cells(row.split("°")[0]) + 1, 13, row)
         self.assertTrue(rows[5].endswith("10.2mm"))
@@ -177,16 +191,16 @@ class Weather(Isolated):
                 sections = menu.split("\n---\n")
                 preview = sections[-3].splitlines()
                 self.assertEqual(len(preview), 13)  # 12 小时，另有一行日落
-                suffix = "点" if argos else "     "
+                suffix = ":00" if argos else "     "
                 self.assertIn(f"21{suffix} 11.0°", preview[-1])
                 days = sections[-2].splitlines()
-                self.assertIn("今天 12-16" if argos else "今天   12-16", days[0])
+                self.assertIn("Today 12-16" if argos else "Today  12-16", days[0])
                 self.assertIn(f"22{suffix} 12.0°", days[1])
                 self.assertIn(f"23{suffix} 13.0°", days[2])
-                self.assertIn("明天 12-17" if argos else "明天   12-17", days[3])
+                self.assertIn("Tmrw 12-17" if argos else "Tmrw   12-17", days[3])
                 self.assertIn(f"00{suffix} 14.0°", days[4])
-                self.assertIn("日落 17:35" if argos else "日落               17:35", days[22])
-                self.assertIn("周五 12-18" if argos else "周五   12-18", days[-2])
+                self.assertIn("Sunset 17:35" if argos else "Sunset             17:35", days[22])
+                self.assertIn("Fri 12-18" if argos else "Fri    12-18", days[-2])
                 self.assertIn(f"00{suffix} 38.0°", days[-1])
                 children = [row for row in days if row.startswith("-- ")]
                 self.assertEqual(len(children), 28)
@@ -197,6 +211,7 @@ class Weather(Isolated):
             http.return_value.__enter__.return_value.read.return_value = b'{"status":"ok"}'
             caiyun.fetch_weather(dict(token="localtest", lng=10, lat=20))
             request = http.call_args.args[0]
+            self.assertIn("lang=en_US", request.full_url)
             self.assertIn("unit=metric:v2", request.full_url)
             self.assertIn("hourlysteps=120", request.full_url)
             self.assertIn("dailysteps=15", request.full_url)
@@ -212,9 +227,9 @@ class Weather(Isolated):
                 self.assertEqual(len(days), count + int(count > 7))
                 self.assertTrue(all(not line.startswith("--") for line in days[:7]))
                 if count == 7:
-                    self.assertNotIn("更多", menu)
+                    self.assertNotIn("More", menu)
                 else:
-                    self.assertEqual(days[7].split(" |")[0], "更多")
+                    self.assertEqual(days[7].split(" |")[0], "More")
                     self.assertIn("12-23    2° ~  7°", days[8])
                     self.assertTrue(all(line.startswith("-- ") for line in days[8:]))
 
@@ -231,7 +246,7 @@ class Weather(Isolated):
             {"datetime": "2026-12-17 12:00", "value": None},
         ]
         menu = caiyun.render(self.data, self.now.timestamp())
-        self.assertRegex(menu, r"明天   12-17 \| .*sfimage=sun.max.fill ")
+        self.assertRegex(menu, r"Tmrw   12-17 \| .*sfimage=sun.max.fill ")
         self.assertRegex(menu, r"-- 00      14.0° \| .*sfimage=moon.fill ")
         self.assertNotIn("00:00", menu)
 
@@ -270,9 +285,9 @@ class Weather(Isolated):
         menu = caiyun.render(self.data, now.timestamp())
         preview, days = menu.split("\n---\n")[-3:-1]
         self.assertIn("00       2.0°", preview)
-        self.assertNotIn("明天", preview)
+        self.assertNotIn("Tmrw", preview)
         self.assertNotIn("12-17", preview)
-        self.assertIn("明天   12-17", days)
+        self.assertIn("Tmrw   12-17", days)
         self.assertIn("10      12.0°", days)
         self.assertNotIn("09      11.0°", days)
 
@@ -281,21 +296,21 @@ class Weather(Isolated):
             indoor = caiyun.indoor_summary()
         menu = caiyun.render(self.data, self.now.timestamp(), cached=True, indoor=indoor)
         lines = [line.split(" |")[0] for line in menu.splitlines()]
-        start = lines.index("室外   5.0°")
+        start = lines.index("Out   5.0°")
         self.assertEqual(lines[start + 1:start + 5], [
-            "相对湿度             65%", "---", "室内  22.0°  体感  23.3°", "相对湿度             60%",
+            "Humidity             65%", "---", "In   22.0°  Feels  23.3°", "Humidity             60%",
         ])
-        self.assertIn("缓存于", menu)
+        self.assertIn("Cached", menu)
 
     def test_indoor_unavailable(self):
         with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 5)):
             indoor = caiyun.indoor_summary()
         menu = caiyun.render(self.data, self.now.timestamp(), indoor=indoor)
-        self.assertIn("室内温湿度获取失败", menu)
+        self.assertIn("Indoor data unavailable", menu)
         self.assertIn("11      11.0°", menu)
         with patch.object(subprocess, "run", return_value=Mock(stdout=b"[]")):
             menu = caiyun.render(self.data, self.now.timestamp(), indoor=caiyun.indoor_summary())
-            self.assertRegex(menu, r"室内暂无有效读数 .*sfimage=house.fill ")
+            self.assertRegex(menu, r"No indoor readings .*sfimage=house.fill ")
 
     def test_indoor_device_pairs(self):
         entities = []
@@ -410,7 +425,7 @@ class Weather(Isolated):
                 header, body = caiyun.render(self.data, now.timestamp()).split("\n", 1)
                 self.assertIn(f"sfimage=cloud.{expected}.fill", body)
                 self.assertIn(":sun.max.fill:" if expected == "sun" else ":moon.fill:", header)
-                self.assertEqual("日落               17:26" in body, (hour, minute) <= (17, 26))
+                self.assertEqual("Sunset             17:26" in body, (hour, minute) <= (17, 26))
 
     def test_sunrise_boundary_and_missing_data(self):
         times = caiyun.sun_times({"astro": [
@@ -448,7 +463,7 @@ class Weather(Isolated):
             "precipitation": [{"date": d, "avg": 0.0677} for d in dates],
         }
         menu = caiyun.render(self.data, self.now.timestamp())
-        for prefix in ("现在 ", "-- 22 ", "今天   12-16 ", "-- 周三   12-23 "):
+        for prefix in ("Now ", "-- 22 ", "Today  12-16 ", "-- Wed    12-23 "):
             line = next(row for row in menu.splitlines() if row.startswith(prefix))
             self.assertIn("sfimage=cloud.drizzle.fill ", line)
         self.assertNotIn("sfimage=cloud.rain.fill ", menu)
@@ -464,12 +479,12 @@ class Weather(Isolated):
         menu = caiyun.render(self.data, self.now.timestamp())
         argos = caiyun.render(self.data, self.now.timestamp(), argos=True)
         cloudy = next(row for row in menu.splitlines() if row.startswith("11      11.0° |"))
-        self.assertIn("今天   12-16    1° ~  8° |", menu)
+        self.assertIn("Today  12-16    1° ~  8° |", menu)
         self.assertIn("sfimage=cloud.sun.fill sfconfig=", cloudy)
-        self.assertIn("⛅ 11点", argos)
+        self.assertIn("⛅ 11:00", argos)
         for symbol, emoji, text in [
-            ("sunset.fill", "🌇", "日落 11:35"),
-            ("cloud.rain.fill", "💦", "今天 12-16"),
+            ("sunset.fill", "🌇", "Sunset 11:35"),
+            ("cloud.rain.fill", "💦", "Today 12-16"),
         ]:
             line = next(row for row in menu.splitlines() if f"sfimage={symbol} " in row)
             self.assertTrue(" ".join(line.split()).startswith(text))
@@ -513,7 +528,7 @@ class Weather(Isolated):
         menu = caiyun.render(self.data, self.now.timestamp())
         self.assert_rain_title(menu, "10:30")
         argos = caiyun.render(self.data, self.now.timestamp(), argos=True)
-        self.assertTrue(argos.startswith('<span foreground="#EBAF00">10:30</span> ☀️晴 5.0°C'))
+        self.assertTrue(argos.startswith('<span foreground="#EBAF00">10:30</span> ☀️ Clear 5.0°C'))
         self.assertNotIn("sfcolor=", argos)
         self.assertIn("image=iVBOR", menu)
         self.assertNotIn(" image=", caiyun.render(self.data, self.now.timestamp(), cached=True))
@@ -584,12 +599,12 @@ class Weather(Isolated):
         }
         with patch.object(caiyun, "render_rain_chart", return_value="chart"):
             menu = caiyun.render(self.data, now.timestamp())
-        self.assertIn("22:15–00:10 预计累计降水 6.2 mm，峰值 30.0 mm/h", menu)
-        self.assertIn("现在    12.0°      5.0mm", menu)
-        self.assertIn("22:15–23:00 预计累计降水 5.0 mm", menu)
+        self.assertIn("22:15–00:10 · Rainfall 6.2 mm · Peak 30.0 mm/h", menu)
+        self.assertIn("Now     12.0°      5.0mm", menu)
+        self.assertIn("22:15–23:00 · Rainfall 5.0 mm", menu)
         self.assertIn("23      12.0°      0.7mm", menu)
         self.assertIn("00      12.0°      0.2mm", menu)
-        self.assertIn("00:00–01:00 预计累计降水 0.2 mm", menu)
+        self.assertIn("00:00–01:00 · Rainfall 0.2 mm", menu)
 
     def test_minute_totals_require_valid_metric_data(self):
         result = self.data["result"]
@@ -681,9 +696,9 @@ class Weather(Isolated):
             patch.object(time, "time", return_value=self.now.timestamp()),
         ):
             self.assertIn("11      11.0°", output(caiyun.main))
-            self.assertIn("缓存于", output(caiyun.main))
+            self.assertIn("Cached", output(caiyun.main))
             os.environ["CAIYUN_LNG"] = "30"
-            self.assertIn("获取天气失败", output(caiyun.main))
+            self.assertIn("Weather unavailable", output(caiyun.main))
 
     def test_incomplete_payload(self):
         for data in (
