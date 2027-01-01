@@ -523,8 +523,10 @@ def symbol_palette(symbol):
     return [SF_COLORS[name].split(",")[theme] for name in layers]
 
 
-def symbol_image(symbol):
+def symbol_image(symbol, *, point_size=None):
     config = {"renderingMode": "Palette", "colors": symbol_palette(symbol), "scale": "medium"}
+    if point_size is not None:
+        config["pointSize"] = point_size
     encoded = base64.b64encode(json.dumps(config).encode()).decode("ascii")
     return f"sfimage={symbol} sfconfig={encoded}"
 
@@ -577,6 +579,11 @@ def cloudy_rain_image(stamp, symbol):
 
 
 def swiftbar_icon(symbol, rain_stamp=None):
+    if symbol == "cloud.fill" and not rain_stamp:
+        try:
+            return "", f"image={cloudy_rain_image('', symbol)}"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return "", symbol_image(symbol, point_size=14)
     if symbol in PARTLY_CLOUDY:
         if not rain_stamp:
             return "", symbol_image(symbol)
@@ -584,7 +591,9 @@ def swiftbar_icon(symbol, rain_stamp=None):
             return "", f"image={cloudy_rain_image(rain_stamp, symbol)}"
         except (OSError, ValueError, subprocess.SubprocessError):
             pass  # Swift 不可用时使用内嵌单色图标，仍将黄色时间放在最左边。
-    params = f"symbolize=true sfsize=13 sfcolor={SF_COLORS[symbol]}"
+    # 扁平的云形在 14 pt 时宽约 16 pt，与相邻按钮对齐。
+    size = 14 if symbol == "cloud.fill" else 13
+    params = f"symbolize=true sfsize={size} sfcolor={SF_COLORS[symbol]}"
     if rain_stamp:
         params += f" image={rain_time_image(rain_stamp)}"
     return f":{symbol}:", params

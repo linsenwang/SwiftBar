@@ -128,6 +128,13 @@ struct RenderRain {
 
     // SwiftBar 将 sfimage 固定在文字左边，预报有雨时需把时间和双色图标一起绘制。
     @MainActor static func title(_ args: [String]) -> String {
+        // 阴天没有降雨时间时，在原生图文间距上再加 2 pt。
+        if args.count == 4, args[0].isEmpty, args[2] == "cloud.fill" {
+            return png(Image(systemName: args[2]).font(.system(size: 14))
+                .foregroundStyle(color(args[3]))
+                .padding(.trailing, 2)
+                .frame(height: 18))
+        }
         guard args.count == 5, NSImage(systemSymbolName: args[2], accessibilityDescription: nil) != nil else { exit(1) }
         let view = HStack(spacing: 7) {
             Text(args[0]).font(.custom("Sarasa Mono SC", size: 13))

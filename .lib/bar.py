@@ -1,5 +1,6 @@
 """Utilities shared by the SwiftBar and Argos entry points (Python 3.9+)."""
 
+import base64
 import fcntl
 import json
 import os
@@ -83,6 +84,20 @@ def lock(path, wait=True):
             yield False
         else:
             yield True
+
+
+ORANGE = "#FF9500"
+RED = "#FF3B30"
+
+
+def button_icon(paths, color=None):
+    """Keep the same menu bar footprint for template and full-color icons."""
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="18">'
+        f'<g fill="{color or "black"}">{paths}</g></svg>'
+    )
+    attribute = "image" if color else "templateImage"
+    return attribute + "=" + base64.b64encode(svg.encode()).decode("ascii")
 
 
 def label(value):

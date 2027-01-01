@@ -351,7 +351,6 @@ class Weather(Isolated):
 
     def test_weather_title_symbols(self):
         for sky, expected in [
-            ("CLOUDY", ":cloud.fill:"),
             ("LIGHT_RAIN", ":cloud.drizzle.fill:"),
             (None, ":thermometer.medium:"),
         ]:
@@ -362,7 +361,22 @@ class Weather(Isolated):
                 self.assertTrue(header.startswith(f"{expected} 5.0 · |"))
                 self.assertIn("symbolize=true", header)
 
-    def test_weather_alignment_only_on_swiftbar_title(self):
+    def test_cloud_title_spacing(self):
+        self.data["result"]["realtime"]["skycon"] = "CLOUDY"
+        with patch.object(caiyun, "cloudy_rain_image", return_value="png") as draw:
+            header = caiyun.render(self.data, self.now.timestamp()).splitlines()[0]
+            draw.assert_called_once_with("", "cloud.fill")
+            self.assertIn(" valign=-1 image=png", header)
+        with patch.object(caiyun, "rain_renderer", side_effect=OSError):
+            header = caiyun.render(self.data, self.now.timestamp()).splitlines()[0]
+        self.assertTrue(header.startswith("5.0 |"))
+        self.assertIn("sfimage=cloud.fill ", header)
+        config = json.loads(base64.b64decode(header.split("sfconfig=")[1].split()[0]))
+        self.assertEqual(config["pointSize"], 14)
+        self.assertEqual(config["colors"], caiyun.symbol_palette("cloud.fill"))
+
+    @patch.object(caiyun, "cloudy_rain_image", return_value="png")
+    def test_weather_alignment_only_on_swiftbar_title(self, draw):
         for sky in ("CLOUDY", "PARTLY_CLOUDY_DAY"):
             with self.subTest(sky=sky):
                 self.data["result"]["realtime"]["skycon"] = sky
@@ -493,13 +507,14 @@ class Weather(Isolated):
             self.assertIn(f"{emoji} {text}", argos)
         self.assertNotIn("sfcolor=", argos)
 
-    def test_weather_symbol_colors(self):
+    @patch.object(caiyun, "rain_renderer", side_effect=OSError)
+    def test_weather_symbol_colors(self, renderer):
         for sky in [*caiyun.SKYCON_MAP, None]:
             with self.subTest(sky=sky):
                 self.data["result"]["realtime"]["skycon"] = sky
                 header = caiyun.render(self.data, self.now.timestamp()).splitlines()[0]
                 self.assertNotRegex(header.split(" |")[0], r"[一-龥]")
-                if sky in ("PARTLY_CLOUDY_DAY", "PARTLY_CLOUDY_NIGHT"):
+                if sky in ("CLOUDY", "PARTLY_CLOUDY_DAY", "PARTLY_CLOUDY_NIGHT"):
                     self.assertIn(" sfconfig=", header)
                 else:
                     self.assertRegex(header, r" sfcolor=#[0-9A-F]{6},#[0-9A-F]{6}( |$)")
@@ -1066,17 +1081,40 @@ class Local(Isolated):
         self.assertFalse(n.CLICK_PATH.exists())
         self.assertFalse(n.REQUEST_PATH.exists())
 
+    def assert_button(self, line, color=None):
+        key = "image" if color else "templateImage"
+        self.assertTrue(line.startswith(f" | {key}="))
+        svg = base64.b64decode(line.split("=", 1)[1].split()[0], validate=True).decode()
+        self.assertIn('width="16" height="18"', svg)
+        self.assertIn(f'fill="{color or "black"}"', svg)
+        return svg
+
+    def test_rss_button_colors(self):
+        rss = load("rss.py")
+        idle = output(rss.render)
+        self.assert_button(idle)
+        self.assertIn("param2=--run terminal=false", idle)
+        bar.write_json(rss.CACHE / "last.json", {"ok": False})
+        self.assertIn('stroke="#FF3B30"', self.assert_button(output(rss.render), "#FF3B30"))
+        with bar.lock(rss.CACHE / "run.lock"):
+            self.assertIn('stroke="#FF9500"', self.assert_button(output(rss.render), "#FF9500"))
+            with patch.object(subprocess, "run") as command:
+                rss.run()
+                command.assert_not_called()
+        bar.write_json(rss.CACHE / "last.json", {"ok": True})
+        self.assert_button(output(rss.render))
+
     def test_betterdisplay_expiry(self):
         b = load("betterdisplay_reinit.py")
         idle = output(b.render)
-        self.assertTrue(idle.startswith(" | templateImage="))
-        icon = idle.split("templateImage=")[1].split()[0]
-        self.assertIn(b"<svg", base64.b64decode(icon, validate=True))
+        self.assert_button(idle)
         self.assertIn("param2=--reinit", idle)
+        with bar.lock(b.STATE_PATH.with_suffix(".lock")):
+            self.assert_button(output(b.render), "#FF9500")
         bar.write_json(b.STATE_PATH, {"ts": time.time(), "ok": False})
-        self.assertTrue(output(b.render).startswith(f"✕ | templateImage={icon} "))
+        self.assert_button(output(b.render), "#FF3B30")
         bar.write_json(b.STATE_PATH, {"ts": time.time(), "ok": True})
-        self.assertTrue(output(b.render).startswith(f"✓ | templateImage={icon} "))
+        self.assert_button(output(b.render), "#34C759")
         with patch.object(b, "refresh") as refresh, patch.object(time, "sleep"):
             b.clear_after(10)
             refresh.assert_not_called()
