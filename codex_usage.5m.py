@@ -228,7 +228,7 @@ def usage_row(left, right, tooltip=""):
     return line + (f" tooltip='{tooltip}'" if tooltip else "")
 
 
-def render(saved, now, error="", indicator=None):
+def render(saved, now, error="", indicator=None, deadline=None):
     week = saved["windows"].get(str(WEEK))
     short = saved["windows"].get(str(FIVE_HOURS))
     title, rows, bars = [], [], []
@@ -241,6 +241,13 @@ def render(saved, now, error="", indicator=None):
         left = reset - now if reset else None
         expired = left is not None and left <= 0
         exhausted = used >= 100
+        # Only shorten a blocked window's wait. Keep the account's sampling period intact.
+        if exhausted and not expired and deadline is not None and deadline > now:
+            if reset is None or deadline < reset:
+                left = deadline - now
+            # The title already shows the wait, so omit the extra rounded hour count.
+            if indicator:
+                indicator = ("", indicator[1])
         if expired:
             value = "Updating"
         elif exhausted and left:
@@ -252,9 +259,10 @@ def render(saved, now, error="", indicator=None):
         title.append(value if swiftbar and name == "W" and not short else f"{name} {value}")
         diff = ""
         elapsed = None
-        if left and 0 < left < minutes * 60:
+        if not exhausted and left and 0 < left < minutes * 60:
             elapsed = 1 - left / (minutes * 60)
-            diff = f"{progress_diff(used / 100, elapsed):+.0f}%"
+            delta = round(progress_diff(used / 100, elapsed))
+            diff = f"{delta:+d}%" if delta else "0%"
         if not expired and not exhausted:
             bars.append((name, used, elapsed))
         if not swiftbar and name == "W" and not exhausted:
@@ -264,7 +272,7 @@ def render(saved, now, error="", indicator=None):
         else:
             rows.append(usage_row(name, f"{100 - used:.1f}%"))
             if left:
-                rows.append(usage_row(duration(left), diff if name == "H" or not exhausted else ""))
+                rows.append(usage_row(duration(left), diff))
                 if name == "W" and not exhausted:
                     daily = min(100 - used, (100 - used) * DAY / left)
                     tip = " · ".join(trend(saved.get("history", []), 100 - used, left))
@@ -304,9 +312,9 @@ def read_usage():
         return saved
 
 
-def render_usage(indicator):
+def render_usage(indicator, deadline):
     try:
-        render(read_usage(), time.time(), indicator=indicator)
+        render(read_usage(), time.time(), indicator=indicator, deadline=deadline)
         return
     except TimeoutError:
         error = "Codex usage request timed out"
@@ -317,7 +325,7 @@ def render_usage(indicator):
     saved = read_json(CACHE)
     if saved.get("windows") and saved.get("ts"):
         try:
-            render(saved, time.time(), error, indicator)
+            render(saved, time.time(), error, indicator, deadline)
             return
         except (KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError):
             pass
@@ -326,8 +334,8 @@ def render_usage(indicator):
 
 
 def main():
-    indicator, forecast, warning = codex_resets.menu(RESETS)
-    render_usage(indicator)
+    indicator, forecast, warning, deadline = codex_resets.menu(RESETS)
+    render_usage(indicator, deadline)
     if forecast:
         print("---")
         print(f"{columns(*forecast)} | {ROW_STYLE} href={codex_resets.SITE}")

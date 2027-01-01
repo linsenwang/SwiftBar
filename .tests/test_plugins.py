@@ -774,7 +774,7 @@ class Codex(Isolated):
         forecast = ("Reset by", "01-01 16:00")
         with (
             patch.object(m, "read_usage", return_value=saved),
-            patch.object(m.codex_resets, "menu", return_value=(None, forecast, "")),
+            patch.object(m.codex_resets, "menu", return_value=(None, forecast, "", None)),
             patch.object(time, "time", return_value=now),
         ):
             lines = output(m.main).splitlines()[1:]
@@ -865,6 +865,41 @@ class Codex(Isolated):
         self.assertNotIn('stroke="black"', svg)
 
     @patch.dict(os.environ, SWIFTBAR="1")
+    def test_exhausted_wait_uses_earlier_regular_reset(self):
+        m = self.m
+        now = 10000
+        scheduled = {"kind": "regular", "time": now + 5400}
+        state = {"latest": None, "scheduled": scheduled}
+        with (
+            patch.object(m.codex_resets, "fetch", return_value=state),
+            patch.object(time, "time", return_value=now),
+        ):
+            for length, personal, expected in (
+                (10080, 3 * m.DAY, "1H 30M"),
+                (300, 4 * 3600, "1H 30M"),
+                (300, 1200, "20M"),
+                (10080, None, "1H 30M"),
+            ):
+                reset = now + personal if personal else None
+                saved = {"windows": {str(length): {"used": 100, "reset": reset}}}
+                with self.subTest(length=length, personal=personal), patch.object(m, "read_usage", return_value=saved):
+                    lines = output(m.main).splitlines()
+                    prefix = "H " if length == 300 else ""
+                    self.assertEqual(lines[0].split(" |")[0], prefix + expected)
+                    self.assertEqual(lines[3].split(" |")[0], expected)
+                    self.assertEqual(saved["windows"][str(length)]["reset"], reset)
+
+            saved = {"windows": {"10080": {"used": 100, "reset": now + 3 * m.DAY}}}
+            with patch.object(m, "read_usage", return_value=saved):
+                scheduled["kind"] = "banked"
+                self.assertIn("\n3D |", output(m.main))
+                scheduled.update(kind="regular", time=now - 1)
+                self.assertIn("\n3D |", output(m.main))
+                scheduled["time"] = now + 5400
+                saved["windows"]["10080"]["used"] = 40
+                self.assertIn("\n3D ", output(m.main))
+
+    @patch.dict(os.environ, SWIFTBAR="1")
     def test_public_reset_lifecycle(self):
         m = self.m
         when = "2027-01-01T08:00:00.000Z"
@@ -898,13 +933,19 @@ class Codex(Isolated):
             clock.return_value = deadline
             self.assertIn("Codex ? Pending |", output(m.main))
             done = output(m.main)
-            self.assertIn("Codex ? Reset |", done)
-            self.assertIn(" color=" + m.codex_resets.BLUE, done)
+            self.assertIn("Codex ? |", done)
+            self.assertNotIn(" color=", done.splitlines()[0])
             self.assertNotIn("Latest reset", done)
             self.assertNotIn("---\n---", done)
             self.assertNotIn("Refresh now", done)
-            clock.return_value += 3600
-            self.assertIn("Codex ? |", output(m.main))
+            restored = {"windows": {"10080": {"used": 0, "reset": deadline + 7 * m.DAY}}}
+            with patch.object(m, "read_usage", return_value=restored):
+                clock.return_value += 300
+                menu = output(m.main)
+                header = menu.splitlines()[0]
+                self.assertTrue(header.startswith(" |"))
+                self.assertIn("templateImage=", header)
+                self.assertNotIn("-0%", menu)
             self.assertIn("Banked            TBD", output(m.main))
 
     def test_close_server(self):

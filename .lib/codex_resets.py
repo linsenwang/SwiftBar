@@ -60,6 +60,7 @@ def render(state, now, stale=False):
     latest, scheduled = state["latest"], state["scheduled"]
     indicator = None
     forecast = None
+    deadline = None
     if scheduled:
         when = scheduled["time"]
         if when is None:
@@ -68,11 +69,13 @@ def render(state, now, stale=False):
         else:
             indicator = countdown(when - now)
             detail = local_time(when)
+            if scheduled["kind"] == "regular" and when > now:
+                deadline = when
         name = "Banked" if scheduled["kind"] == "banked" else "Reset by"
         forecast = ("Pending" if when is not None and when <= now else name, detail)
-    elif latest and 0 <= now - latest["time"] < HOUR:
-        indicator = ("Banked" if latest["kind"] == "banked" else "Reset", BLUE)
-    return indicator, forecast, warning
+    elif latest and latest["kind"] == "banked" and 0 <= now - latest["time"] < HOUR:
+        indicator = ("Banked", BLUE)
+    return indicator, forecast, warning, deadline
 
 
 def menu(path):
@@ -84,4 +87,4 @@ def menu(path):
         try:
             return render(read_json(path), time.time(), stale=True)
         except (OSError, ValueError, KeyError, TypeError, OverflowError):
-            return None, None, " · Unavailable"
+            return None, None, " · Unavailable", None
